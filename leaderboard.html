@@ -782,7 +782,7 @@ function render(){
     // OBJ rate, which produces a wildly misleading number — so those three columns also
     // require their own gametype-specific sample size before qualifying as "above the fold".
     const aQualified=a.seriesPlayed>=MIN_SERIES, bQualified=b.seriesPlayed>=MIN_SERIES;
-    const RATE_SORTS=new Set(['kd','kda','assists_s','caps_s','hill_s','ball_s']);
+    const RATE_SORTS=new Set(['kd','kda','kills_s','assists_s','caps_s','hill_s','ball_s']);
     const OBJ_RATE_FIELD={caps_s:'capsSeriesCount',hill_s:'hillSeriesCount',ball_s:'ballSeriesCount'};
     if(RATE_SORTS.has(currentSort)){
       const objField=OBJ_RATE_FIELD[currentSort];
@@ -797,6 +797,7 @@ function render(){
       case'kd':return(b.deaths?b.kills/b.deaths:b.kills)-(a.deaths?a.kills/a.deaths:a.kills);
       case'kda':return((b.kills+b.assists)/(b.deaths||1))-((a.kills+a.assists)/(a.deaths||1));
       case'assists':return b.assists-a.assists;
+      case'kills_s':return (b.seriesPlayed?b.kills/b.seriesPlayed:0)-(a.seriesPlayed?a.kills/a.seriesPlayed:0);
       case'assists_s':return (b.seriesPlayed?b.assists/b.seriesPlayed:0)-(a.seriesPlayed?a.assists/a.seriesPlayed:0);
       case'deaths':return b.deaths-a.deaths;
       case'wins':{
@@ -874,7 +875,7 @@ function render(){
   let html=calloutsHtml+`
   <div class="section-title">Player Stats</div>
   <div class="sort-wrap">
-    <button class="sort-btn ${currentSort==='kills'?'active':''}" onclick="setSort('kills')">Kills</button>
+    <button class="sort-btn ${currentSort==='kills'?'active':''}" onclick="setSort('kills')">Kills</button><button class="sort-btn ${currentSort==='kills_s'?'active':''}" onclick="setSort('kills_s')">Kills/Series</button>
     <button class="sort-btn ${currentSort==='kd'?'active':''}" onclick="setSort('kd')">K/D</button>
     ${!is1v1?`<button class="sort-btn ${currentSort==='kda'?'active':''}" onclick="setSort('kda')">KDA</button>`:''}
     ${!is1v1?`<button class="sort-btn ${currentSort==='assists'?'active':''}" onclick="setSort('assists')">Assists</button><button class="sort-btn ${currentSort==='assists_s'?'active':''}" onclick="setSort('assists_s')">Ast/Series</button>`:''}
@@ -891,6 +892,7 @@ function render(){
       <th class="${currentSort==='wins'?'sorted':''}" onclick="setSort('wins')">W / ${is1v1?'T / ':''}L</th>
       <th>${seriesLabel}</th>
       <th class="${currentSort==='kills'?'sorted':''}" onclick="setSort('kills')">Kills</th>
+      <th class="obj-per ${currentSort==='kills_s'?'sorted':''}" onclick="setSort('kills_s')" title="Average kills per series played (needs 5+ series)">Kills/S</th>
       <th class="${currentSort==='deaths'?'sorted':''}" onclick="setSort('deaths')">Deaths</th>
       ${!is1v1?`<th class="${currentSort==='assists'?'sorted':''}" onclick="setSort('assists')">Assists</th><th class="obj-per ${currentSort==='assists_s'?'sorted':''}" onclick="setSort('assists_s')" title="Average assists per series played">Ast/S</th>`:''}
       <th class="${currentSort==='kd'?'sorted':''}" onclick="setSort('kd')">K/D</th>
@@ -958,7 +960,7 @@ function render(){
       <td colspan="2"></td>
       <td>${recordCell}</td>
       <td>${p.seriesPlayed}</td>
-      <td>${p.kills}</td><td>${p.deaths}</td>
+      <td>${p.kills}</td><td class="obj-per-val">${p.seriesPlayed>=MIN_SERIES?(p.kills/p.seriesPlayed).toFixed(1):'—'}</td><td>${p.deaths}</td>
       ${!is1v1?`<td>${p.assists}</td><td class="obj-per-val">${p.seriesPlayed>=MIN_SERIES?(p.assists/p.seriesPlayed).toFixed(1):'—'}</td>`:''}
       <td class="${kdClass(p.kills,p.deaths)}">${kd(p.kills,p.deaths)}</td>
       ${!is1v1?`<td class="${kdaClass(p.kills,p.assists,p.deaths)}">${kda(p.kills,p.assists,p.deaths)}</td>`:''}
