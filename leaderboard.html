@@ -1452,7 +1452,8 @@ async function doMerge(){
   try{
     const resp=await fetch(WORKER_URL+'/leaderboard/merge',{method:'POST',headers:{'Content-Type':'application/json','X-Admin-Token':adminToken},body:JSON.stringify({fromKey,toKey,mode:currentMode})});
     const result=await resp.json();if(result.error)throw new Error(result.error);
-    msgEl.textContent='✓ Merged. Refreshing...';msgEl.className='admin-msg success';setTimeout(()=>load(),1500);
+    const hr=result.history;
+    msgEl.textContent='✓ Merged'+(hr?` — also relabelled ${hr.historyEntriesRenamed} History entries so streaks and records follow${hr.skippedConflicts?` (${hr.skippedConflicts} skipped: both tags in one series)`:''}.`:'.')+(result.historyError?` History relabel failed (${result.historyError}) — run "Rename in History" below to finish.`:'')+' Refreshing...';msgEl.className='admin-msg success';setTimeout(()=>load(),2500);
   }catch(e){msgEl.textContent=`Error: ${e.message}`;msgEl.className='admin-msg error';}
 }
 

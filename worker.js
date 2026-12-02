@@ -151,6 +151,46 @@ async function addHistoryMetadata(env, k, raw) {
   } catch (e) { /* non-fatal: the entry still reads fine without metadata */ }
 }
 
+// After two tags are merged on a leaderboard, the old tag must also be relabelled in
+// History and in the saved game reports, because streaks, Ride or Die / Nemesis, H2H and
+// player-page records are all read from History by name. This ONLY rewrites names — it
+// never touches leaderboard totals, so nothing can be double counted. Entries where the
+// target name is already present (the same person listed twice) are skipped and counted.
+async function relabelPlayerInHistory(env, ctx, mode, oldName, newName) {
+  const oldKey = normalizeName(oldName), newKey = normalizeName(newName);
+  const out = { historyEntriesRenamed: 0, reportsUpdated: 0, reportsNotFound: 0, reportsBadData: 0, skippedConflicts: 0 };
+  if (!oldKey || !newKey || oldKey === newKey) return out;
+  const { list, raws } = await loadHistory(env, ctx);
+  for (let idx = 0; idx < list.length; idx++) {
+    const raw = raws[idx];
+    if (!raw) continue;
+    let entry;
+    try { entry = JSON.parse(raw); } catch (e) { continue; }
+    if ((entry.mode || '4v4') !== mode) continue;
+    const names = [...(entry.squad1 || []), ...(entry.squad2 || [])];
+    if (!names.some(n => normalizeName(n) === oldKey)) continue;
+    if (names.some(n => normalizeName(n) === newKey)) { out.skippedConflicts++; continue; }
+    entry.squad1 = (entry.squad1 || []).map(n => normalizeName(n) === oldKey ? newName : n);
+    entry.squad2 = (entry.squad2 || []).map(n => normalizeName(n) === oldKey ? newName : n);
+    await putHistory(env, list[idx].name, entry);
+    out.historyEntriesRenamed++;
+    const reportRaw = entry.reportId ? await env.REPORTS.get(entry.reportId) : null;
+    if (!reportRaw) { out.reportsNotFound++; continue; }
+    let games;
+    try { games = JSON.parse(reportRaw); } catch (e) { out.reportsBadData++; continue; }
+    if (!Array.isArray(games)) { out.reportsBadData++; continue; }
+    let changed = false;
+    games.forEach(g => ['redTeam', 'blueTeam'].forEach(tk => (g[tk] || []).forEach(p => {
+      if (p.name && normalizeName(p.name) === oldKey) { p.name = newName; changed = true; }
+    })));
+    if (changed) {
+      await env.REPORTS.put(entry.reportId, JSON.stringify(games), { expirationTtl: 60 * 60 * 24 * 365 * 2 });
+      out.reportsUpdated++;
+    }
+  }
+  return out;
+}
+
 function randomId(len = 6) {
   const chars = 'abcdefghjkmnpqrstuvwxyz23456789';
   let id = '';
@@ -843,10 +883,18 @@ export default {
         to.hillSeriesCount = (to.hillSeriesCount || 0) + (from.hillSeriesCount || 0);
         to.ballSeriesCount = (to.ballSeriesCount || 0) + (from.ballSeriesCount || 0);
         to.capsSeriesCount = (to.capsSeriesCount || 0) + (from.capsSeriesCount || 0);
+        const fromDisplayName = from.displayName || fromKey;
         delete leaderboard[fromKey];
         await env.REPORTS.put(lbKey(resolvedMode), JSON.stringify(leaderboard));
         await saveSnapshot(leaderboard, env, resolvedMode);
-        return jsonResponse({ status: 'merged' }, 200, origin);
+        // The merge itself is done and saved. Relabelling History is a separate, name-only
+        // step: if it fails, the leaderboard is still correct and the Rename in History
+        // tool can finish the job, so a failure here is reported rather than thrown.
+        let history = null, historyError = null;
+        try {
+          history = await relabelPlayerInHistory(env, ctx, resolvedMode, fromDisplayName, to.displayName || toKey);
+        } catch (e) { historyError = e.message; }
+        return jsonResponse({ status: 'merged', history, historyError }, 200, origin);
       } catch (err) {
         return jsonResponse({ error: err.message }, 500, origin);
       }
