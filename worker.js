@@ -283,6 +283,7 @@ async function saveHistoryEntry(games, seriesWinner, mode, reportId, playedAt, e
 
   let s1Wins = 0, s2Wins = 0;
   games.forEach(g => {
+    if (g.winner === 'Tie') return; // re-run / tied games give neither squad a win
     const wt = g.winner === 'Red' ? (g.redTeam || []) : (g.blueTeam || []);
     if (wt.length > 0) {
       const firstName = wt[0].name;
@@ -1546,6 +1547,7 @@ export default {
         const squad1 = new Set((g1.redTeam || []).map(p => p.name).filter(Boolean));
         let s1Wins = 0, s2Wins = 0;
         games.forEach(g => {
+          if (g.winner === 'Tie') return;
           const wt = g.winner === 'Red' ? (g.redTeam || []) : (g.blueTeam || []);
           if (wt.length > 0) {
             const inSquad1 = squad1.has(wt[0].name) || [...squad1].some(n => n && wt[0].name && n.toLowerCase() === wt[0].name.toLowerCase());
