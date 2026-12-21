@@ -68,6 +68,29 @@
   .squad-player.picked { border: 1px solid var(--gold); background: rgba(245,158,11,0.15); }
   .tag { font-size: 10px; font-weight: 700; letter-spacing: 0.5px; text-transform: uppercase; color: var(--muted); border: 1px solid var(--border2); border-radius: 99px; padding: 1px 8px; margin-left: 8px; white-space: nowrap; }
   .tag-cap { background: var(--gold); border-color: var(--gold); color: #000; }
+  .bo-btns { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+  .bo-btn { flex: 1; min-width: 80px; padding: 10px; background: var(--surface2); border: 1.5px solid var(--border2); border-radius: 8px; font-family: 'Barlow Condensed', sans-serif; font-size: 15px; font-weight: 700; letter-spacing: 1px; text-transform: uppercase; color: var(--muted); cursor: pointer; transition: all 0.15s; }
+  .bo-btn:hover { border-color: var(--accent); color: var(--text); }
+  .bo-btn.active { border-color: var(--accent); background: var(--accent-dim); color: var(--accent); }
+  .game-row { background: var(--surface2); border: 1px solid var(--border); border-radius: 10px; padding: 0.7rem 1rem; display: flex; align-items: center; gap: 0.9rem; margin-bottom: 6px; }
+  .game-row.editing { border-color: var(--accent); }
+  .game-num { font-family: 'Barlow Condensed', sans-serif; font-size: 22px; font-weight: 800; color: var(--muted); width: 34px; flex-shrink: 0; text-align: center; }
+  .game-num.repeat { color: var(--gold); }
+  .game-info { flex: 1; min-width: 0; }
+  .game-map { font-family: 'Barlow Condensed', sans-serif; font-size: 19px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.5px; }
+  .game-meta { font-size: 12px; color: var(--muted); }
+  .gametype-badge { font-family: 'Barlow Condensed', sans-serif; font-size: 12px; font-weight: 700; letter-spacing: 1px; text-transform: uppercase; padding: 3px 10px; border-radius: 99px; white-space: nowrap; }
+  .badge-slayer { background: rgba(74,158,255,0.12); color: var(--accent); border: 1px solid rgba(74,158,255,0.25); }
+  .badge-ctf { background: rgba(167,139,250,0.12); color: #a78bfa; border: 1px solid rgba(167,139,250,0.25); }
+  .badge-oddball { background: rgba(74,222,128,0.12); color: var(--green); border: 1px solid rgba(74,222,128,0.25); }
+  .badge-koth { background: rgba(245,158,11,0.12); color: var(--gold); border: 1px solid rgba(245,158,11,0.25); }
+  .repeat-pill { font-size: 10px; font-weight: 700; letter-spacing: 1px; text-transform: uppercase; color: var(--gold); background: rgba(245,158,11,0.1); border: 1px solid rgba(245,158,11,0.25); padding: 2px 8px; border-radius: 99px; margin-left: 8px; }
+  .edit-btn { background: none; border: 1px solid var(--border2); border-radius: 6px; color: var(--muted); font-size: 15px; padding: 5px 9px; cursor: pointer; line-height: 1; }
+  .edit-btn:hover { color: var(--accent); border-color: var(--accent); }
+  .edit-select-group { flex: 1; display: flex; gap: 8px; flex-wrap: wrap; }
+  .edit-select { background: var(--bg); color: var(--text); border: 1px solid var(--border2); border-radius: 6px; padding: 8px 10px; font-family: 'Barlow Condensed', sans-serif; font-size: 14px; font-weight: 700; letter-spacing: 0.5px; text-transform: uppercase; cursor: pointer; }
+  .tie-note { background: rgba(245,158,11,0.08); border: 1px solid rgba(245,158,11,0.25); border-radius: 8px; padding: 10px 14px; font-size: 13px; color: var(--gold); margin-top: 10px; }
+  .maps-box { margin-top: 1.25rem; padding-top: 1.1rem; border-top: 1px solid var(--border); }
   .meta { font-size: 12px; color: var(--muted); margin-top: 10px; }
   .admin-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
   .admin-row .field { flex: 1; min-width: 180px; }
@@ -100,10 +123,10 @@
   <!-- Current squads -->
   <div class="panel hidden" id="currentPanel">
     <div class="panel-head">
-      <div class="panel-title">Current Series Squads</div>
+      <div class="panel-title">Current Series</div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
-        <button class="btn btn-small" id="copyBtn" onclick="copySquads()">Copy for Discord</button>
-        <button class="btn btn-small btn-danger admin-only hidden" onclick="clearQueue('squads')">Clear squads</button>
+        <button class="btn btn-small" id="copyBtn" onclick="copySquads()">Copy squads</button>
+        <button class="btn btn-small btn-danger" onclick="finishSeries()">Series done · new check-in</button>
       </div>
     </div>
     <div class="squads" id="squads"></div>
@@ -111,6 +134,20 @@
     <div class="admin-only hidden" style="margin-top:12px;">
       <div class="msg" style="margin:0 0 8px;color:var(--muted)">Admin: click two players (in the squads or the queue) to select them, then swap.</div>
       <button class="btn btn-small btn-primary" id="swapBtn" onclick="doSwap()" disabled>Swap selected players</button>
+    </div>
+
+    <div class="maps-box">
+      <div class="panel-head" style="margin-bottom:0.7rem;">
+        <div class="panel-title">Maps</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button class="btn btn-small hidden" id="mapsCopyBtn" onclick="copyMaps()">Copy maps</button>
+        </div>
+      </div>
+      <div class="bo-btns" id="boBtns"></div>
+      <button class="btn btn-primary" id="mapsGenBtn" onclick="generateMaps()" style="width:100%;">Generate Maps</button>
+      <div class="msg" id="mapsMsg"></div>
+      <div id="mapsList" style="margin-top:10px;"></div>
+      <div class="tie-note hidden" id="mapsTieNote">If a game ends in a tie, replay that same map &amp; gametype before moving to the next game in the list.</div>
     </div>
   </div>
 
@@ -167,6 +204,16 @@ let leaderboardNames=[];
 let adminToken=null;
 let picked=[];                  // admin swap selection (max 2 names)
 let pendingVerify=null;
+let mapsBo=5;                   // chosen Best-of for the next Generate
+let editingMapIdx=null;         // which map row is open for editing (polling won't redraw the maps while this is set)
+const BO_OPTS=[3,5,7,9];
+const MAP_POOL=[
+  {name:'Onslaught',types:['CTF']},{name:'Narrows',types:['Slayer','CTF']},{name:'Pit',types:['Slayer','CTF']},
+  {name:'Guardian',types:['Oddball']},{name:'Amp',types:['Slayer']},{name:'Heretic',types:['Slayer','CTF']},{name:'Construct',types:['KOTH']}
+];
+const GAMETYPES=['CTF','Slayer','Oddball','KOTH'];
+function mapsFor(gt){return MAP_POOL.filter(m=>m.types.includes(gt)).map(m=>m.name);}
+function gtBadge(gt){const g=(gt||'').toLowerCase();return g==='ctf'?'badge-ctf':g==='oddball'?'badge-oddball':g==='koth'?'badge-koth':'badge-slayer';}
 
 function lsGet(k){try{return localStorage.getItem(k);}catch(e){return null;}}
 function lsSet(k,v){try{localStorage.setItem(k,v);}catch(e){}}
@@ -314,9 +361,81 @@ function render(){
     const when=new Date(cur.createdAt).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'});
     el('squadMeta').textContent='Generated at '+when+(cur.balanceLabel?' · '+cur.balanceLabel+' ('+(cur.gapPct||0).toFixed(1)+'% gap)':'');
   }
+  renderMaps();
   // admin visibility
   document.querySelectorAll('.admin-only').forEach(e=>e.classList.toggle('hidden',!adminToken));
   el('swapBtn').disabled=picked.length!==2;
+}
+
+// ── Maps ──
+function renderMaps(){
+  const cur=S.current;if(!cur)return;
+  const maps=cur.maps;
+  if(maps&&BO_OPTS.includes(maps.bo)&&editingMapIdx===null)mapsBo=maps.bo;
+  if(editingMapIdx!==null)return;     // don't rebuild the list under someone who is mid-edit
+  const bo=el('boBtns');bo.innerHTML='';
+  BO_OPTS.forEach(n=>{const b=document.createElement('button');b.className='bo-btn'+(n===mapsBo?' active':'');b.textContent='Best of '+n;b.onclick=()=>{mapsBo=n;renderMaps();};bo.appendChild(b);});
+  el('mapsGenBtn').textContent=maps?'Reroll Maps (Best of '+mapsBo+')':'Generate Maps';
+  el('mapsCopyBtn').classList.toggle('hidden',!maps);
+  el('mapsTieNote').classList.toggle('hidden',!maps);
+  const list=el('mapsList');list.innerHTML='';
+  if(!maps)return;
+  maps.games.forEach((g,i)=>{
+    const row=document.createElement('div');row.className='game-row';
+    const num=document.createElement('div');num.className='game-num'+(g.isRepeat?' repeat':'');num.textContent=String(g.gameNumber);row.appendChild(num);
+    const info=document.createElement('div');info.className='game-info';
+    const mp=document.createElement('div');mp.className='game-map';mp.textContent=g.mapName;
+    if(g.isRepeat){const r=document.createElement('span');r.className='repeat-pill';r.textContent='Repeat';mp.appendChild(r);}
+    const meta=document.createElement('div');meta.className='game-meta';meta.textContent='Game '+g.gameNumber+' of '+maps.games.length;
+    info.appendChild(mp);info.appendChild(meta);row.appendChild(info);
+    const bd=document.createElement('div');bd.className='gametype-badge '+gtBadge(g.gametype);bd.textContent=g.gametype;row.appendChild(bd);
+    const eb=document.createElement('button');eb.className='edit-btn';eb.title='Swap this game';eb.textContent='✏️';eb.onclick=()=>{editingMapIdx=i;renderMapEditor(i);};row.appendChild(eb);
+    list.appendChild(row);
+  });
+}
+function renderMapEditor(idx){
+  const g=S.current.maps.games[idx];
+  const list=el('mapsList');const rows=list.children;const row=rows[idx];
+  const ed=document.createElement('div');ed.className='game-row editing';
+  const num=document.createElement('div');num.className='game-num';num.textContent=String(g.gameNumber);ed.appendChild(num);
+  const grp=document.createElement('div');grp.className='edit-select-group';
+  const gtSel=document.createElement('select');gtSel.className='edit-select';
+  GAMETYPES.forEach(t=>{const o=document.createElement('option');o.value=t;o.textContent=t;if(t===g.gametype)o.selected=true;gtSel.appendChild(o);});
+  const mapSel=document.createElement('select');mapSel.className='edit-select';
+  function fillMaps(gt,keep){
+    mapSel.innerHTML='';const valid=mapsFor(gt);
+    valid.forEach(m=>{const o=document.createElement('option');o.value=m;o.textContent=m;mapSel.appendChild(o);});
+    mapSel.value=valid.includes(keep)?keep:valid[0];
+  }
+  fillMaps(g.gametype,g.mapName);
+  gtSel.onchange=()=>fillMaps(gtSel.value,mapSel.value);
+  grp.appendChild(gtSel);grp.appendChild(mapSel);ed.appendChild(grp);
+  const done=document.createElement('button');done.className='btn btn-small btn-primary';done.textContent='✓ Save';
+  done.onclick=async()=>{
+    try{const r=await api('/queue/maps/edit',{method:'POST',body:JSON.stringify({index:idx,gametype:gtSel.value,mapName:mapSel.value})});editingMapIdx=null;applyState(r);setMsg('mapsMsg','');}
+    catch(e){setMsg('mapsMsg',e.message,'err');}
+  };
+  const cancel=document.createElement('button');cancel.className='btn btn-small';cancel.textContent='Cancel';
+  cancel.onclick=()=>{editingMapIdx=null;renderMaps();};
+  ed.appendChild(done);ed.appendChild(cancel);
+  list.replaceChild(ed,row);
+}
+async function generateMaps(){
+  const btn=el('mapsGenBtn');btn.disabled=true;setMsg('mapsMsg','');editingMapIdx=null;
+  try{applyState(await api('/queue/maps/generate',{method:'POST',body:JSON.stringify({bo:mapsBo})}));}
+  catch(e){setMsg('mapsMsg',e.message,'err');}
+  btn.disabled=false;
+}
+function copyMaps(){
+  const m=S.current&&S.current.maps;if(!m)return;
+  const text='**Lock in H3 — 4v4 Best of '+m.bo+'**\n```\n'+m.games.map(g=>'Game '+g.gameNumber+': '+g.mapName+' — '+g.gametype).join('\n')+'\n```';
+  const b=el('mapsCopyBtn');const t=b.textContent;
+  if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(text).then(()=>{b.textContent='Copied!';setTimeout(()=>b.textContent=t,1500);}).catch(()=>{});
+}
+async function finishSeries(){
+  if(!confirm('Mark this series as done and clear the squads and maps for everyone?'))return;
+  try{editingMapIdx=null;applyState(await api('/queue/finish',{method:'POST',body:'{}'}));}
+  catch(e){setMsg('joinMsg',e.message,'err');}
 }
 
 // ── Polling ──

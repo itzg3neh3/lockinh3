@@ -636,6 +636,7 @@ async function loadQueue(env) {
   if (!q || !Array.isArray(q.queue)) q = { queue: [], current: null, version: 0 };
   const cutoff = Date.now() - QUEUE_MAX_AGE_MS;
   q.queue = q.queue.filter(p => p && p.name && p.joinedAt > cutoff);
+  if (q.current && q.current.createdAt < cutoff) q.current = null; // a finished series' squads and maps don't linger
   return q;
 }
 
@@ -648,7 +649,7 @@ async function saveQueue(env, q) {
 function publicQueue(q) {
   return {
     queue: q.queue.map(p => ({ name: p.name, joinedAt: p.joinedAt })),
-    current: q.current ? { id: q.current.id, createdAt: q.current.createdAt, squad1: q.current.squad1, squad2: q.current.squad2, meta: q.current.meta || {}, gapPct: q.current.gapPct, leader: q.current.leader, balanceLabel: q.current.balanceLabel } : null,
+    current: q.current ? { id: q.current.id, createdAt: q.current.createdAt, squad1: q.current.squad1, squad2: q.current.squad2, meta: q.current.meta || {}, gapPct: q.current.gapPct, leader: q.current.leader, balanceLabel: q.current.balanceLabel, maps: q.current.maps || null } : null,
     version: q.version || 0,
     updatedAt: q.updatedAt || 0,
     size: QUEUE_SIZE,
@@ -824,6 +825,125 @@ async function postSquadsToDiscord(env, q) {
     const resp = await fetch(env.DISCORD_WEBHOOK_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     if (!resp.ok) console.log('Discord webhook returned', resp.status);
   } catch (e) { console.log('Discord webhook failed:', e && e.message); }
+}
+
+// ── Map generation for the queue: a straight port of mapgenerator.html's 4v4 logic ──
+const MG_4V4_MAPS = [
+  { name: 'Onslaught', types: ['CTF'] },
+  { name: 'Narrows',   types: ['Slayer', 'CTF'] },
+  { name: 'Pit',       types: ['Slayer', 'CTF'] },
+  { name: 'Guardian',  types: ['Oddball'] },
+  { name: 'Amp',       types: ['Slayer'] },
+  { name: 'Heretic',   types: ['Slayer', 'CTF'] },
+  { name: 'Construct', types: ['KOTH'] }
+];
+
+function mgShuffle(arr) {
+  const a = arr.slice();
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+function mgEntries(entries) {
+  const seenCounts = {};
+  return entries.map((entry, i) => {
+    seenCounts[entry.map.name] = (seenCounts[entry.map.name] || 0) + 1;
+    return {
+      gameNumber: i + 1,
+      mapName: entry.map.name,
+      gametype: entry.gametype,
+      isRepeat: seenCounts[entry.map.name] > 1
+    };
+  });
+}
+
+// 4v4 series starts CTF, then Slayer, then hits a time-based objective game (Oddball or
+// KOTH) at game 3 — same as before. From there, every series just keeps alternating
+// CTF/Slayer for the rest of its games, EXCEPT Best of 9, which gets one more objective
+// slot partway through (game 6) so both Oddball and KOTH get used across a longer series.
+// Best of 3/5/7 only ever get that single objective game at game 3 — a Bo7 no longer
+// forces a second time-based game in, so its back half (games 4-7) is just a normal
+// CTF → Slayer → CTF → Slayer continuation. The Oddball/KOTH slot alternates between the
+// two if there happen to be two of them in a series (so game 3 might be Oddball and game
+// 6 would then be KOTH, or vice versa). Each CTF/Slayer slot picks a map that hasn't been
+// used yet in the series where possible, and never repeats the map that was just played
+// in the previous game. Additionally, every Slayer game must use a map from the opposite
+// weapon-loadout group of the CTF game that preceded it, so a series never runs two
+// BR-only maps (or two sniper/rockets maps) back-to-back.
+const MG_BR_ONLY = new Set(['Onslaught', 'Heretic', 'Amp']);
+const MG_POWER_WEAPON = new Set(['Narrows', 'Pit']);
+
+function mgPickMap(pool, usedNames, prevMapName) {
+  let candidates = pool.filter(m => !usedNames.has(m.name) && m.name !== prevMapName);
+  if (!candidates.length) candidates = pool.filter(m => m.name !== prevMapName);
+  if (!candidates.length) candidates = pool.slice();
+  return mgShuffle(candidates)[0];
+}
+
+function mgBuild4v4(count) {
+  const ctfPool = MG_4V4_MAPS.filter(m => m.types.includes('CTF'));
+  const slayerPool = MG_4V4_MAPS.filter(m => m.types.includes('Slayer'));
+  const guardian = MG_4V4_MAPS.find(m => m.name === 'Guardian');
+  const construct = MG_4V4_MAPS.find(m => m.name === 'Construct');
+  const objTypeOrder = mgShuffle(['Oddball', 'KOTH']);
+
+  // Objective slots land at game 3, and again at game 6 for Best of 9 only — everything
+  // shorter caps out at that first one. (Walking in steps of 3 and stopping once the cap
+  // is hit is just a compact way to say "game 3, then game 6 if we need a second one.")
+  const maxObjSlots = count >= 9 ? 2 : 1;
+  const objSlotIndices = new Set();
+  for (let i = 2; i < count && objSlotIndices.size < maxObjSlots; i += 3) objSlotIndices.add(i);
+
+  const usedNames = new Set();
+  const entries = [];
+  let objOccurrence = 0;
+  let nextNonObjType = 'CTF'; // Alternates CTF/Slayer across every non-objective slot, independent of where the objective slot(s) fall.
+
+  for (let i = 0; i < count; i++) {
+    const prevMapName = entries.length ? entries[entries.length - 1].map.name : null;
+
+    if (objSlotIndices.has(i)) {
+      const gametype = objTypeOrder[objOccurrence % 2];
+      const map = gametype === 'Oddball' ? guardian : construct;
+      entries.push({ map, gametype });
+      usedNames.add(map.name);
+      objOccurrence++;
+    } else if (nextNonObjType === 'CTF') {
+      const map = mgPickMap(ctfPool, usedNames, prevMapName);
+      entries.push({ map, gametype: 'CTF' });
+      usedNames.add(map.name);
+      nextNonObjType = 'Slayer';
+    } else {
+      // The Slayer map must come from the opposite weapon-loadout group of the CTF
+      // map that just came before it (prevMapName is always that CTF map here, since
+      // Slayer only ever follows CTF in this alternation).
+      let slayerCandidates = slayerPool;
+      if (prevMapName && MG_BR_ONLY.has(prevMapName)) {
+        slayerCandidates = slayerPool.filter(m => MG_POWER_WEAPON.has(m.name));
+      } else if (prevMapName && MG_POWER_WEAPON.has(prevMapName)) {
+        slayerCandidates = slayerPool.filter(m => MG_BR_ONLY.has(m.name));
+      }
+      if (!slayerCandidates.length) slayerCandidates = slayerPool;
+      const map = mgPickMap(slayerCandidates, usedNames, prevMapName);
+      entries.push({ map, gametype: 'Slayer' });
+      usedNames.add(map.name);
+      nextNonObjType = 'CTF';
+    }
+  }
+
+  return mgEntries(entries);
+}
+
+const MG_BO_OPTIONS = [3, 5, 7, 9];
+const MG_GAMETYPES = ['CTF', 'Slayer', 'Oddball', 'KOTH'];
+function mgMapsFor(gametype) { return MG_4V4_MAPS.filter(m => m.types.includes(gametype)).map(m => m.name); }
+// Flags the 2nd+ appearance of a map name, exactly like mapgenerator.html does after a manual edit.
+function mgRecompute(series) {
+  const seen = {};
+  series.forEach(g => { seen[g.mapName] = (seen[g.mapName] || 0) + 1; g.isRepeat = seen[g.mapName] > 1; });
 }
 
 function locateQueuePlayer(q, name) {
@@ -1769,6 +1889,46 @@ export default {
         const k = normalizeName(cleanQueueName(name));
         const q = await loadQueue(env);
         q.queue = q.queue.filter(p => normalizeName(p.name) !== k);
+        await saveQueue(env, q);
+        return jsonResponse({ ok: true, ...publicQueue(q) }, 200, origin);
+      } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
+    }
+
+    // Maps for the current squads (4v4): generate the whole series, tweak single games, or
+    // finish the series (clears the squads and maps so the page is ready for a fresh check-in).
+    if (request.method === 'POST' && url.pathname === '/queue/maps/generate') {
+      try {
+        const { bo } = await request.json();
+        const n = MG_BO_OPTIONS.includes(Number(bo)) ? Number(bo) : 5;
+        const q = await loadQueue(env);
+        if (!q.current) throw new Error('Generate squads first');
+        q.current.maps = { bo: n, games: mgBuild4v4(n), generatedAt: Date.now() };
+        await saveQueue(env, q);
+        return jsonResponse({ ok: true, ...publicQueue(q) }, 200, origin);
+      } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
+    }
+
+    if (request.method === 'POST' && url.pathname === '/queue/maps/edit') {
+      try {
+        const { index, gametype, mapName } = await request.json();
+        const q = await loadQueue(env);
+        if (!q.current || !q.current.maps) throw new Error('No maps generated yet');
+        const g = q.current.maps.games[Number(index)];
+        if (!g) throw new Error('No such game');
+        if (!MG_GAMETYPES.includes(gametype)) throw new Error('Unknown gametype');
+        const valid = mgMapsFor(gametype);
+        if (!valid.includes(mapName)) throw new Error(`${mapName} isn't available for ${gametype}`);
+        g.gametype = gametype; g.mapName = mapName;
+        mgRecompute(q.current.maps.games);
+        await saveQueue(env, q);
+        return jsonResponse({ ok: true, ...publicQueue(q) }, 200, origin);
+      } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
+    }
+
+    if (request.method === 'POST' && url.pathname === '/queue/finish') {
+      try {
+        const q = await loadQueue(env);
+        q.current = null;
         await saveQueue(env, q);
         return jsonResponse({ ok: true, ...publicQueue(q) }, 200, origin);
       } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
