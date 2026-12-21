@@ -658,7 +658,7 @@ async function saveQueue(env, q, store) {
 function publicQueue(q) {
   return {
     queue: q.queue.map(p => ({ name: p.name, joinedAt: p.joinedAt })),
-    current: q.current ? { id: q.current.id, createdAt: q.current.createdAt, squad1: q.current.squad1, squad2: q.current.squad2, meta: q.current.meta || {}, gapPct: q.current.gapPct, leader: q.current.leader, balanceLabel: q.current.balanceLabel, maps: q.current.maps || null } : null,
+    current: q.current ? { id: q.current.id, createdAt: q.current.createdAt, squad1: q.current.squad1, squad2: q.current.squad2, meta: q.current.meta || {}, gapPct: q.current.gapPct, leader: q.current.leader, balanceLabel: q.current.balanceLabel, maps: q.current.maps || null, approved: !!q.current.approved, approvedAt: q.current.approvedAt || 0 } : null,
     version: q.version || 0,
     updatedAt: q.updatedAt || 0,
     size: QUEUE_SIZE,
@@ -986,7 +986,6 @@ async function handleQueueRoute({ request, url, env, ctx, origin, store, isAdmin
         let generated = false;
         if (q.queue.length >= QUEUE_SIZE) { await generateQueueSquads(env, q); generated = true; }
         await saveQueue(env, q, store);
-        if (generated) ctx.waitUntil(postSquadsToDiscord(env, q));
         return jsonResponse({ ok: true, generated, ...publicQueue(q) }, 200, origin);
       } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
     }
@@ -1033,6 +1032,22 @@ async function handleQueueRoute({ request, url, env, ctx, origin, store, isAdmin
       } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
     }
 
+    // Approve the squads: locks them for non-admins and posts them to Discord (once).
+    if (request.method === 'POST' && url.pathname === '/queue/approve') {
+      try {
+        const body = await request.json().catch(() => ({}));
+        const q = await loadQueue(env, store);
+        if (!q.current) throw new Error('No squads to approve');
+        if (body && body.id && body.id !== q.current.id) throw new Error('These squads changed — refresh and try again');
+        if (q.current.approved) return jsonResponse({ ok: true, alreadyApproved: true, ...publicQueue(q) }, 200, origin);
+        q.current.approved = true;
+        q.current.approvedAt = Date.now();
+        await saveQueue(env, q, store);
+        ctx.waitUntil(postSquadsToDiscord(env, q));
+        return jsonResponse({ ok: true, ...publicQueue(q) }, 200, origin);
+      } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
+    }
+
     if (request.method === 'POST' && url.pathname === '/queue/finish') {
       try {
         const q = await loadQueue(env, store);
@@ -1068,13 +1083,16 @@ async function handleQueueRoute({ request, url, env, ctx, origin, store, isAdmin
 
     // Swap two players: squad <-> squad, squad <-> someone in the queue, or queue order.
     if (request.method === 'POST' && url.pathname === '/queue/swap') {
-      if (!isAdmin) return jsonResponse({ error: 'Unauthorized' }, 401, origin);
       try {
         const { a, b } = await request.json();
         const q = await loadQueue(env, store);
+        // Until the squads are approved anyone can fix them (squad <-> squad or squad <-> queue). After that, admin only.
+        const open = !!(q.current && !q.current.approved);
+        if (!isAdmin && !open) return jsonResponse({ error: q.current ? 'Squads are already approved — ask an admin to change them' : 'Unauthorized' }, 401, origin);
         const pa = locateQueuePlayer(q, a), pb = locateQueuePlayer(q, b);
         if (!pa || !pb) throw new Error('One of those players is no longer in the queue or squads');
         if (pa.where === pb.where && pa.i === pb.i) throw new Error('Pick two different players');
+        if (!isAdmin && pa.where === 'q' && pb.where === 'q') throw new Error('Pick at least one player from the squads');
         const get = p => p.where === 's1' ? q.current.squad1[p.i] : p.where === 's2' ? q.current.squad2[p.i] : q.queue[p.i];
         const set = (p, v) => { if (p.where === 's1') q.current.squad1[p.i] = v; else if (p.where === 's2') q.current.squad2[p.i] = v; else q.queue[p.i] = v; };
         const va = get(pa), vb = get(pb);
