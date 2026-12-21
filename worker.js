@@ -796,6 +796,36 @@ async function rescoreQueueCurrent(env, q) {
   sqApplyToCurrent(q, { team1: t1, team2: t2, s1, s2, gap: Math.abs(s1 - s2) }, players, q.current.id);
 }
 
+// Posts the freshly generated squads to Discord through the webhook stored in the
+// DISCORD_WEBHOOK_URL secret. Best-effort: it never throws, and does nothing if the secret
+// isn't set. allowed_mentions is empty so a typed tag like "@everyone" can't ping anyone.
+function discordEscape(s) { return String(s).replace(/([\\*_`~|>])/g, '\\$1'); }
+
+async function postSquadsToDiscord(env, q) {
+  try {
+    if (!env.DISCORD_WEBHOOK_URL || !q.current) return;
+    const c = q.current;
+    const line = n => `${c.meta && c.meta[n] && c.meta[n].captain ? '👑 ' : ''}${discordEscape(n)}`;
+    const fields = [
+      { name: '🔴 Squad 1 (Red)', value: c.squad1.map(line).join('\n').slice(0, 1000), inline: true },
+      { name: '🔵 Squad 2 (Blue)', value: c.squad2.map(line).join('\n').slice(0, 1000), inline: true },
+    ];
+    if (q.queue.length) fields.push({ name: 'In for next series', value: q.queue.map(p => discordEscape(p.name)).join(', ').slice(0, 1000) });
+    const body = {
+      allowed_mentions: { parse: [] },
+      embeds: [{
+        title: '🔒 Lock in H3 — 4v4 Squads Ready',
+        description: `${c.balanceLabel || 'Squads generated'}${typeof c.gapPct === 'number' ? ` (${c.gapPct.toFixed(1)}% gap)` : ''}\n[Open the queue page](${SITE_ORIGIN}/queue.html)`,
+        color: 0x4a9eff,
+        fields,
+        timestamp: new Date(c.createdAt).toISOString(),
+      }],
+    };
+    const resp = await fetch(env.DISCORD_WEBHOOK_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    if (!resp.ok) console.log('Discord webhook returned', resp.status);
+  } catch (e) { console.log('Discord webhook failed:', e && e.message); }
+}
+
 function locateQueuePlayer(q, name) {
   const k = normalizeName(name);
   const m = n => normalizeName(n) === k;
@@ -1728,6 +1758,7 @@ export default {
         let generated = false;
         if (q.queue.length >= QUEUE_SIZE) { await generateQueueSquads(env, q); generated = true; }
         await saveQueue(env, q);
+        if (generated) ctx.waitUntil(postSquadsToDiscord(env, q));
         return jsonResponse({ ok: true, generated, ...publicQueue(q) }, 200, origin);
       } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
     }
