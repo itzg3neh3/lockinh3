@@ -689,7 +689,7 @@ function calcObjMVP(players,games){
   return best;
 }
 // Calculates both MVP (best) and Top Shitter (worst) using the same weighted formula:
-// 40% KDA + 30% +/- + 20% K/D + 10% OBJ (flag caps, ball time, hill time weighted equally)
+// 35% KDA + 25% +/- + 15% K/D + 25% OBJ (flag caps, ball time, hill time weighted equally)
 function calcSeriesExtremes(players,games){
   if(!players.length)return{best:null,worst:null};
   const kdas=players.map(p=>p.deaths>0?(p.kills+p.assists)/p.deaths:(p.kills+p.assists));
@@ -720,7 +720,7 @@ function calcSeriesExtremes(players,games){
     const nPM=normalize(pms[i],pmMin,pmMax);
     const nKD=normalize(kds[i],kdMin,kdMax);
     const nObj=hasObj?normalize(objScores[i],objMin,objMax):0;
-    const score=hasObj?nKDA*0.4+nPM*0.3+nKD*0.2+nObj*0.1:nKDA*0.45+nPM*0.35+nKD*0.2;
+    const score=hasObj?nKDA*0.35+nPM*0.25+nKD*0.15+nObj*0.25:nKDA*0.45+nPM*0.35+nKD*0.2;
     if(score>bestScore){bestScore=score;best=p;}
     if(score<worstScore){worstScore=score;worst=p;}
   });

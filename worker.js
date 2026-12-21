@@ -361,7 +361,7 @@ function aggregatePlayersW(games, squad1, squad2) {
 }
 
 // Best (Series MVP) and worst (Top Shitter) via the same weighted formula used
-// in index.html: 40% KDA + 30% +/- + 20% K/D + 10% OBJ (equal-weighted across
+// in index.html: 35% KDA + 25% +/- + 15% K/D + 25% OBJ (equal-weighted across
 // flag caps / hill time / ball time), falling back to 45/35/20 when a series
 // has no OBJ games at all (which is always true for 2v2, since it's Slayer-only).
 function calcSeriesExtremesW(players) {
@@ -393,7 +393,7 @@ function calcSeriesExtremesW(players) {
     const nPM = normalize(pms[i], pmMin, pmMax);
     const nKD = normalize(kds[i], kdMin, kdMax);
     const nObj = hasObj ? normalize(objScores[i], objMin, objMax) : 0;
-    const score = hasObj ? nKDA * 0.4 + nPM * 0.3 + nKD * 0.2 + nObj * 0.1 : nKDA * 0.45 + nPM * 0.35 + nKD * 0.2;
+    const score = hasObj ? nKDA * 0.35 + nPM * 0.25 + nKD * 0.15 + nObj * 0.25 : nKDA * 0.45 + nPM * 0.35 + nKD * 0.2;
     if (score > bestScore) { bestScore = score; best = p; }
     if (score < worstScore) { worstScore = score; worst = p; }
   });

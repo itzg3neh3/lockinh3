@@ -622,7 +622,7 @@ function calcWeightedObjScore(p,totals){
 }
 
 // Calculates both All-Time MVP (best) and All-Time Top Shitter (worst) using the same
-// weighting: 40% KDA / 30% +/- / 20% K/D / 10% OBJ (flag caps, ball time, hill time weighted equally)
+// weighting: 35% KDA / 25% +/- / 15% K/D / 25% OBJ (flag caps, ball time, hill time weighted equally)
 function calcAllTimeExtremes(pool,totals,hasObj){
   if(!pool.length)return{best:null,worst:null};
   const kdas=pool.map(p=>p.deaths>0?(p.kills+p.assists)/p.deaths:(p.kills+p.assists));
@@ -644,7 +644,7 @@ function calcAllTimeExtremes(pool,totals,hasObj){
     const nPM=normalize(pms[i],pmMin,pmMax);
     const nKD=normalize(kds[i],kdMin,kdMax);
     const nObj=hasObj?normalize(objScores[i],objMin,objMax):0;
-    const score=hasObj?nKDA*0.4+nPM*0.3+nKD*0.2+nObj*0.1:nKDA*0.45+nPM*0.35+nKD*0.2;
+    const score=hasObj?nKDA*0.35+nPM*0.25+nKD*0.15+nObj*0.25:nKDA*0.45+nPM*0.35+nKD*0.2;
     if(score>bestScore){bestScore=score;best=p;}
     if(score<worstScore){worstScore=score;worst=p;}
   });
