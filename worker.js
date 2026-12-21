@@ -630,6 +630,20 @@ function cleanQueueName(raw) {
   return String(raw || '').replace(/[\u0000-\u001f<>]/g, '').replace(/\s+/g, ' ').trim().slice(0, 24);
 }
 
+// Remove-votes: { [normalized target]: [normalized voters] }. A vote only counts while both people are still checked in.
+function pruneQueueVotes(q) {
+  const inQ = new Set(q.queue.map(p => normalizeName(p.name)));
+  const out = {};
+  Object.keys(q.votes || {}).forEach(t => {
+    if (!inQ.has(t)) return;
+    const v = (q.votes[t] || []).filter(x => inQ.has(x) && x !== t);
+    if (v.length) out[t] = v;
+  });
+  q.votes = out;
+}
+// Strict majority of the OTHER players in the queue, and never fewer than 2 votes.
+function votesNeeded(q) { return Math.max(2, Math.floor((q.queue.length - 1) / 2) + 1); }
+
 function kvQueueStore(env) {
   return {
     get: () => env.REPORTS.get(QUEUE_KEY),
@@ -644,6 +658,7 @@ async function loadQueue(env, store) {
   if (!q || !Array.isArray(q.queue)) q = { queue: [], current: null, version: 0 };
   const cutoff = Date.now() - QUEUE_MAX_AGE_MS;
   q.queue = q.queue.filter(p => p && p.name && p.joinedAt > cutoff);
+  pruneQueueVotes(q);
   if (q.current && q.current.createdAt < cutoff) q.current = null; // a finished series' squads and maps don't linger
   return q;
 }
@@ -657,7 +672,8 @@ async function saveQueue(env, q, store) {
 
 function publicQueue(q) {
   return {
-    queue: q.queue.map(p => ({ name: p.name, joinedAt: p.joinedAt })),
+    queue: q.queue.map(p => ({ name: p.name, joinedAt: p.joinedAt, voters: ((q.votes || {})[normalizeName(p.name)] || []).map(k => (q.queue.find(x => normalizeName(x.name) === k) || {}).name).filter(Boolean) })),
+    votesNeeded: votesNeeded(q),
     current: q.current ? { id: q.current.id, createdAt: q.current.createdAt, squad1: q.current.squad1, squad2: q.current.squad2, meta: q.current.meta || {}, gapPct: q.current.gapPct, leader: q.current.leader, balanceLabel: q.current.balanceLabel, maps: q.current.maps || null, approved: !!q.current.approved, approvedAt: q.current.approvedAt || 0 } : null,
     version: q.version || 0,
     updatedAt: q.updatedAt || 0,
@@ -987,6 +1003,33 @@ async function handleQueueRoute({ request, url, env, ctx, origin, store, isAdmin
         if (q.queue.length >= QUEUE_SIZE) { await generateQueueSquads(env, q); generated = true; }
         await saveQueue(env, q, store);
         return jsonResponse({ ok: true, generated, ...publicQueue(q) }, 200, origin);
+      } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
+    }
+
+    // Vote to remove a player from the check-in list. Voting again retracts the vote.
+    if (request.method === 'POST' && url.pathname === '/queue/vote') {
+      try {
+        const { voter, target } = await request.json();
+        const kv = normalizeName(cleanQueueName(voter)), kt = normalizeName(cleanQueueName(target));
+        const q = await loadQueue(env, store);
+        const inQ = k => q.queue.some(p => normalizeName(p.name) === k);
+        if (!kv || !inQ(kv)) throw new Error('Only players who are checked in can vote');
+        if (!inQ(kt)) throw new Error('That player is no longer in the queue');
+        if (kv === kt) throw new Error("You can't vote on yourself — use Leave");
+        if (q.queue.length < 3) throw new Error('Voting needs at least 3 people in the queue');
+        q.votes = q.votes || {};
+        const list = q.votes[kt] || [];
+        const had = list.includes(kv);
+        q.votes[kt] = had ? list.filter(x => x !== kv) : list.concat(kv);
+        let removed = null;
+        if (q.votes[kt].length >= votesNeeded(q)) {
+          removed = (q.queue.find(p => normalizeName(p.name) === kt) || {}).name;
+          q.queue = q.queue.filter(p => normalizeName(p.name) !== kt);
+          delete q.votes[kt];
+        }
+        pruneQueueVotes(q);
+        await saveQueue(env, q, store);
+        return jsonResponse({ ok: true, removed, ...publicQueue(q) }, 200, origin);
       } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
     }
 

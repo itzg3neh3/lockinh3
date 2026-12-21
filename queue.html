@@ -54,6 +54,7 @@
   .q-item { display: flex; align-items: center; gap: 10px; padding: 9px 12px; background: var(--surface2); border: 1px solid var(--border); border-radius: 7px; margin-bottom: 6px; }
   .q-num { font-family: 'Barlow Condensed', sans-serif; font-weight: 800; color: var(--muted); width: 22px; }
   .q-name { flex: 1; font-weight: 600; word-break: break-word; }
+  .q-wait { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; margin-right: 8px; }
   .q-me { font-size: 11px; color: var(--accent); margin-left: 6px; font-family: 'Barlow Condensed', sans-serif; letter-spacing: 1px; text-transform: uppercase; }
   .empty { color: var(--muted); font-size: 14px; padding: 6px 2px; }
   .squads { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
@@ -308,6 +309,13 @@ function verifyJoin(name){
     }catch(e){}
   },2500);
 }
+async function voteRemove(target){
+  try{
+    const r=await api('/queue/vote',{method:'POST',body:JSON.stringify({voter:myName(),target})});
+    applyState(r);
+    if(r.removed)setMsg('joinMsg',r.removed+' was voted out — a spot is open.','ok');
+  }catch(e){setMsg('joinMsg',e.message,'err');}
+}
 async function leaveQueue(name){
   try{applyState(await api('/queue/leave',{method:'POST',body:JSON.stringify({name})}));}
   catch(e){setMsg('joinMsg',e.message,'err');}
@@ -318,8 +326,19 @@ function applyState(s){
   if(!s||!Array.isArray(s.queue))return;
   // Ignore an older snapshot arriving after a newer one (stale edge cache) so check-ins don't flicker away
   if(s.updatedAt&&S.updatedAt&&s.updatedAt<S.updatedAt&&Date.now()-S.updatedAt<120000)return;
+  if(s.serverTime)clockOffset=s.serverTime-Date.now();
   S=s;render();
 }
+// Waiting timer: uses the server's clock (offset learned from each poll) so every device agrees.
+let clockOffset=0;
+function waitText(t){
+  const s=Math.max(0,Math.floor((Date.now()+clockOffset-t)/1000));
+  if(s<60)return s+'s';
+  const m=Math.floor(s/60);if(m<60)return m+'m '+String(s%60).padStart(2,'0')+'s';
+  return Math.floor(m/60)+'h '+String(m%60).padStart(2,'0')+'m';
+}
+function tickWaits(){document.querySelectorAll('.q-wait').forEach(e=>{e.textContent=waitText(Number(e.dataset.t));});}
+setInterval(tickWaits,1000);
 function swapMode(){return !!(adminToken||(S.current&&!S.current.approved));}
 function render(){
   const size=S.size||8;
@@ -337,6 +356,7 @@ function render(){
     const nm=document.createElement('span');nm.className='q-name';nm.textContent=p.name;
     if(mine&&norm(p.name)===mine){const me=document.createElement('span');me.className='q-me';me.textContent='you';nm.appendChild(me);}
     li.appendChild(num);li.appendChild(nm);
+    const wt=document.createElement('span');wt.className='q-wait';wt.dataset.t=p.joinedAt;wt.textContent=waitText(p.joinedAt);wt.title='Time in the queue';li.appendChild(wt);
     if(swapMode()){
       const pk=document.createElement('button');pk.className='btn btn-small';pk.textContent=picked.includes(p.name)?'Selected':'Select';
       pk.onclick=()=>pickPlayer(p.name);li.appendChild(pk);
@@ -346,6 +366,18 @@ function render(){
     }else if(mine&&norm(p.name)===mine){
       const lv=document.createElement('button');lv.className='btn btn-small btn-danger';lv.textContent='Leave';
       lv.onclick=()=>leaveQueue(p.name);li.appendChild(lv);
+    }
+    // vote-to-remove: only for checked-in players, on other people
+    const iAmIn=mine&&q.some(x=>norm(x.name)===mine);
+    const vs=p.voters||[];
+    if(iAmIn&&norm(p.name)!==mine&&!adminToken&&q.length>=3){
+      const iVoted=vs.some(v=>norm(v)===mine);
+      const vb=document.createElement('button');vb.className='btn btn-small'+(iVoted?' btn-danger':'');
+      vb.textContent=(iVoted?'Voted ':'Vote out ')+vs.length+'/'+(S.votesNeeded||2);
+      vb.title='Vote to remove this player from the queue (majority removes them)';
+      vb.onclick=()=>voteRemove(p.name);li.appendChild(vb);
+    }else if(vs.length){
+      const vt=document.createElement('span');vt.className='q-wait';vt.textContent='votes '+vs.length+'/'+(S.votesNeeded||2);li.appendChild(vt);
     }
     list.appendChild(li);
   });
