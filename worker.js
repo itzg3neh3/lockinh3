@@ -615,6 +615,198 @@ async function mergeSeriesIntoLeaderboard(games, seriesWinner, env, mode) {
   return leaderboard;
 }
 
+// ── Series queue (queue.html) ───────────────────────────────────────────
+// One KV record holds the open check-in queue and the most recently generated squads.
+// When the 8th player checks in, squads are generated on the server (so everybody sees
+// the same result), the first 8 leave the queue, and anyone after them is already "in
+// for the next series" at the front of the fresh queue.
+const QUEUE_KEY = 'queue:4v4';
+const QUEUE_SIZE = 8;
+const QUEUE_MAX_LEN = 40;
+const QUEUE_MAX_AGE_MS = 4 * 60 * 60 * 1000;   // check-ins older than this drop off
+const QUEUE_RECORD_TTL = 60 * 60 * 24;          // whole record expires after a day idle
+
+function cleanQueueName(raw) {
+  return String(raw || '').replace(/[\u0000-\u001f<>]/g, '').replace(/\s+/g, ' ').trim().slice(0, 24);
+}
+
+async function loadQueue(env) {
+  let q = null;
+  try { const raw = await env.REPORTS.get(QUEUE_KEY); if (raw) q = JSON.parse(raw); } catch (e) { q = null; }
+  if (!q || !Array.isArray(q.queue)) q = { queue: [], current: null, version: 0 };
+  const cutoff = Date.now() - QUEUE_MAX_AGE_MS;
+  q.queue = q.queue.filter(p => p && p.name && p.joinedAt > cutoff);
+  return q;
+}
+
+async function saveQueue(env, q) {
+  q.version = (q.version || 0) + 1;
+  q.updatedAt = Date.now();
+  await env.REPORTS.put(QUEUE_KEY, JSON.stringify(q), { expirationTtl: QUEUE_RECORD_TTL });
+}
+
+function publicQueue(q) {
+  return {
+    queue: q.queue.map(p => ({ name: p.name, joinedAt: p.joinedAt })),
+    current: q.current ? { id: q.current.id, createdAt: q.current.createdAt, squad1: q.current.squad1, squad2: q.current.squad2, meta: q.current.meta || {}, gapPct: q.current.gapPct, leader: q.current.leader, balanceLabel: q.current.balanceLabel } : null,
+    version: q.version || 0,
+    updatedAt: q.updatedAt || 0,
+    size: QUEUE_SIZE,
+    serverTime: Date.now(),
+  };
+}
+
+// ── Squad balancing: a straight port of squadgenerator.html's logic ──────────
+// Each known player (4v4 leaderboard entry with 5+ series) is scored from the lobby-relative
+// min/max-normalised KDA, plus/minus per series, K/D, win % and objective contribution; new
+// or unknown tags get the lobby's average score. The two highest scores become captains on
+// opposite squads, then every way of dividing the other six is tried and one of the four
+// closest-to-even splits is picked at random.
+const SQ_MIN_SERIES = 5;
+const SQ_ROLE_THRESHOLD = 0.55;
+
+function sqNorm(val, mn, mx) { return mx === mn ? 0.5 : (val - mn) / (mx - mn); }
+
+function sqLookup(lb, name) {
+  const found = lb[normalizeName(name)] || null;
+  if (!found || (found.seriesPlayed || 0) < SQ_MIN_SERIES) return { name: name.trim(), isNeutral: true };
+  const played = found.seriesPlayed || 0;
+  const k = found.kills || 0, d = found.deaths || 0, a = found.assists || 0;
+  return {
+    name: found.displayName, isNeutral: false, seriesPlayed: played,
+    kdVal: d === 0 ? (k > 0 ? k : 0) : k / d,
+    kdaVal: d === 0 ? (k + a) : (k + a) / d,
+    winPct: (found.seriesWon || 0) / played,
+    pmPerSeries: (k - d) / played,
+    capsPerSeries: (found.flagCaps || 0) / played,
+    hillPerSeries: (found.hillSecs || 0) / played,
+    ballPerSeries: (found.ballSecs || 0) / played,
+    assistsPerSeries: a / played,
+  };
+}
+
+function sqScores(players) {
+  const known = players.filter(p => !p.isNeutral);
+  if (!known.length) { players.forEach(p => { p.score = 0.5; }); return players; }
+  const mm = arr => [Math.min(...arr), Math.max(...arr)];
+  const [kdaMin, kdaMax] = mm(known.map(p => p.kdaVal));
+  const [pmMin, pmMax] = mm(known.map(p => p.pmPerSeries));
+  const [kdMin, kdMax] = mm(known.map(p => p.kdVal));
+  const [wpMin, wpMax] = mm(known.map(p => p.winPct));
+  const [asMin, asMax] = mm(known.map(p => p.assistsPerSeries));
+  const [capsMin, capsMax] = mm(known.map(p => p.capsPerSeries));
+  const [hillMin, hillMax] = mm(known.map(p => p.hillPerSeries));
+  const [ballMin, ballMax] = mm(known.map(p => p.ballPerSeries));
+  const hasCaps = capsMax > 0, hasHills = hillMax > 0, hasBalls = ballMax > 0;
+  const hasObj = hasCaps || hasHills || hasBalls;
+  known.forEach(p => {
+    const nKDA = sqNorm(p.kdaVal, kdaMin, kdaMax), nPM = sqNorm(p.pmPerSeries, pmMin, pmMax);
+    const nKD = sqNorm(p.kdVal, kdMin, kdMax), nWP = sqNorm(p.winPct, wpMin, wpMax);
+    let nObj = 0;
+    if (hasObj) {
+      const parts = [];
+      if (hasCaps) parts.push(sqNorm(p.capsPerSeries, capsMin, capsMax));
+      if (hasHills) parts.push(sqNorm(p.hillPerSeries, hillMin, hillMax));
+      if (hasBalls) parts.push(sqNorm(p.ballPerSeries, ballMin, ballMax));
+      nObj = parts.reduce((s, v) => s + v, 0) / parts.length;
+    }
+    p.nObj = nObj; p.nAssists = sqNorm(p.assistsPerSeries, asMin, asMax); p.nKD = nKD; p.nWP = nWP;
+    p.score = hasObj
+      ? (nKDA * 0.30 + nPM * 0.20 + nKD * 0.15 + nWP * 0.20 + nObj * 0.15)
+      : (nKDA * 0.35 + nPM * 0.25 + nKD * 0.20 + nWP * 0.20);
+    const cands = [
+      { label: 'OBJ Focused', emoji: '🎯', val: hasObj ? p.nObj : -1 },
+      { label: 'Assist Machine', emoji: '🤝', val: p.nAssists },
+      { label: 'Top Slayer', emoji: '⭐', val: p.nKD },
+      { label: 'Closer', emoji: '🏆', val: p.nWP },
+    ];
+    const best = cands.reduce((a, b) => (b.val > a.val ? b : a));
+    p.roleTag = best.val >= SQ_ROLE_THRESHOLD ? { label: best.label, emoji: best.emoji } : { label: 'All-Around', emoji: '⚙️' };
+  });
+  const avg = known.reduce((s, p) => s + p.score, 0) / known.length;
+  players.filter(p => p.isNeutral).forEach(p => { p.score = avg; });
+  return players;
+}
+
+function sqCombinations(arr, k) {
+  const out = [];
+  (function helper(start, combo) {
+    if (combo.length === k) { out.push(combo.slice()); return; }
+    for (let i = start; i < arr.length; i++) { combo.push(arr[i]); helper(i + 1, combo); combo.pop(); }
+  })(0, []);
+  return out;
+}
+
+function sqBuildSquads(players, squadSize) {
+  const sorted = players.slice().sort((a, b) => b.score - a.score);
+  const captain1 = sorted[0], captain2 = sorted[1];
+  const remaining = sorted.slice(2);
+  const splits = sqCombinations(remaining.map((_, i) => i), squadSize - 1).map(idx => {
+    const team1 = [captain1].concat(idx.map(i => remaining[i]));
+    const team2 = [captain2].concat(remaining.filter((_, i) => !idx.includes(i)));
+    const s1 = team1.reduce((s, p) => s + p.score, 0), s2 = team2.reduce((s, p) => s + p.score, 0);
+    return { team1, team2, s1, s2, gap: Math.abs(s1 - s2) };
+  });
+  splits.sort((a, b) => a.gap - b.gap);
+  const pool = splits.slice(0, Math.min(4, splits.length));
+  return pool[Math.floor(Math.random() * pool.length)];
+}
+
+// Stores squads (plain name arrays), per-player badges, and the balance read-out.
+function sqApplyToCurrent(q, split, players, existingId) {
+  const byName = {};
+  players.forEach(p => { byName[p.name] = p; });
+  const gapPct = (split.s1 + split.s2) > 0 ? (split.gap / ((split.s1 + split.s2) / 2)) * 100 : 0;
+  const capNames = new Set(players.slice().sort((a, b) => b.score - a.score).slice(0, 2).map(p => p.name));
+  const meta = {};
+  players.forEach(p => { meta[p.name] = { neutral: !!p.isNeutral, role: p.roleTag ? `${p.roleTag.emoji} ${p.roleTag.label}` : null, captain: capNames.has(p.name) }; });
+  const lead = split.s1 > split.s2 ? 1 : 2;
+  q.current = {
+    id: existingId || randomId(6), createdAt: (q.current && existingId) ? q.current.createdAt : Date.now(),
+    squad1: split.team1.map(p => p.name), squad2: split.team2.map(p => p.name),
+    meta, gapPct: Math.round(gapPct * 10) / 10, leader: gapPct < 8 ? 0 : lead,
+    balanceLabel: gapPct < 8 ? 'Nearly Even Matchup' : gapPct < 20 ? `Slight Edge to Squad ${lead}` : 'Uneven Matchup',
+  };
+}
+
+async function sqLoadLeaderboard(env) {
+  try { const raw = await env.REPORTS.get(lbKey('4v4')); return raw ? JSON.parse(raw) : {}; } catch (e) { return {}; }
+}
+
+async function generateQueueSquads(env, q) {
+  const lb = await sqLoadLeaderboard(env);
+  const names = q.queue.slice(0, QUEUE_SIZE).map(p => p.name);
+  const players = sqScores(names.map(n => sqLookup(lb, n)));
+  // sqLookup returns the leaderboard's spelling for known players; keep the typed spelling as the key
+  players.forEach((p, i) => { p.name = names[i]; });
+  sqApplyToCurrent(q, sqBuildSquads(players, QUEUE_SIZE / 2), players, null);
+  q.queue = q.queue.slice(QUEUE_SIZE);
+}
+
+// After an admin swap, re-score the new lobby so captains, badges and the balance read-out
+// match the squads exactly as they now stand (the squads themselves are left untouched).
+async function rescoreQueueCurrent(env, q) {
+  const lb = await sqLoadLeaderboard(env);
+  const names = [...q.current.squad1, ...q.current.squad2];
+  const players = sqScores(names.map(n => sqLookup(lb, n)));
+  players.forEach((p, i) => { p.name = names[i]; });
+  const byName = {}; players.forEach(p => { byName[p.name] = p; });
+  const t1 = q.current.squad1.map(n => byName[n]), t2 = q.current.squad2.map(n => byName[n]);
+  const s1 = t1.reduce((s, p) => s + p.score, 0), s2 = t2.reduce((s, p) => s + p.score, 0);
+  sqApplyToCurrent(q, { team1: t1, team2: t2, s1, s2, gap: Math.abs(s1 - s2) }, players, q.current.id);
+}
+
+function locateQueuePlayer(q, name) {
+  const k = normalizeName(name);
+  const m = n => normalizeName(n) === k;
+  if (q.current) {
+    let i = q.current.squad1.findIndex(m); if (i >= 0) return { where: 's1', i };
+    i = q.current.squad2.findIndex(m); if (i >= 0) return { where: 's2', i };
+  }
+  const qi = q.queue.findIndex(p => m(p.name)); if (qi >= 0) return { where: 'q', i: qi };
+  return null;
+}
+
 export default {
   async fetch(request, env, ctx) {
     const origin = request.headers.get('Origin') || '';
@@ -1512,6 +1704,90 @@ export default {
       } catch (err) {
         return jsonResponse({ error: err.message }, 500, origin);
       }
+    }
+
+    // ── Series queue ─────────────────────────────────────────────────────
+    // GET /queue, POST /queue/join, POST /queue/leave are open to anyone on the site.
+    // swap / remove / clear need the admin token.
+    if (request.method === 'GET' && url.pathname === '/queue') {
+      try { return jsonResponse(publicQueue(await loadQueue(env)), 200, origin); }
+      catch (err) { return jsonResponse({ error: err.message }, 500, origin); }
+    }
+
+    if (request.method === 'POST' && url.pathname === '/queue/join') {
+      try {
+        const body = await request.json();
+        const name = cleanQueueName(body.name);
+        if (!name || !normalizeName(name)) throw new Error('Pick or type a gamertag first');
+        const q = await loadQueue(env);
+        if (q.queue.some(p => normalizeName(p.name) === normalizeName(name))) {
+          return jsonResponse({ error: `${name} is already checked in`, alreadyIn: true, ...publicQueue(q) }, 409, origin);
+        }
+        if (q.queue.length >= QUEUE_MAX_LEN) throw new Error('The queue is full right now');
+        q.queue.push({ name, joinedAt: Date.now() });
+        let generated = false;
+        if (q.queue.length >= QUEUE_SIZE) { await generateQueueSquads(env, q); generated = true; }
+        await saveQueue(env, q);
+        return jsonResponse({ ok: true, generated, ...publicQueue(q) }, 200, origin);
+      } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
+    }
+
+    if (request.method === 'POST' && url.pathname === '/queue/leave') {
+      try {
+        const { name } = await request.json();
+        const k = normalizeName(cleanQueueName(name));
+        const q = await loadQueue(env);
+        q.queue = q.queue.filter(p => normalizeName(p.name) !== k);
+        await saveQueue(env, q);
+        return jsonResponse({ ok: true, ...publicQueue(q) }, 200, origin);
+      } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
+    }
+
+    if (request.method === 'POST' && url.pathname === '/queue/remove') {
+      if (!await validateAdminToken(request, env)) return jsonResponse({ error: 'Unauthorized' }, 401, origin);
+      try {
+        const { name } = await request.json();
+        const k = normalizeName(cleanQueueName(name));
+        const q = await loadQueue(env);
+        q.queue = q.queue.filter(p => normalizeName(p.name) !== k);
+        await saveQueue(env, q);
+        return jsonResponse({ ok: true, ...publicQueue(q) }, 200, origin);
+      } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
+    }
+
+    if (request.method === 'POST' && url.pathname === '/queue/clear') {
+      if (!await validateAdminToken(request, env)) return jsonResponse({ error: 'Unauthorized' }, 401, origin);
+      try {
+        const { scope } = await request.json();
+        const q = await loadQueue(env);
+        if (scope === 'squads' || scope === 'all') q.current = null;
+        if (scope === 'queue' || scope === 'all') q.queue = [];
+        await saveQueue(env, q);
+        return jsonResponse({ ok: true, ...publicQueue(q) }, 200, origin);
+      } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
+    }
+
+    // Swap two players: squad <-> squad, squad <-> someone in the queue, or queue order.
+    if (request.method === 'POST' && url.pathname === '/queue/swap') {
+      if (!await validateAdminToken(request, env)) return jsonResponse({ error: 'Unauthorized' }, 401, origin);
+      try {
+        const { a, b } = await request.json();
+        const q = await loadQueue(env);
+        const pa = locateQueuePlayer(q, a), pb = locateQueuePlayer(q, b);
+        if (!pa || !pb) throw new Error('One of those players is no longer in the queue or squads');
+        if (pa.where === pb.where && pa.i === pb.i) throw new Error('Pick two different players');
+        const get = p => p.where === 's1' ? q.current.squad1[p.i] : p.where === 's2' ? q.current.squad2[p.i] : q.queue[p.i];
+        const set = (p, v) => { if (p.where === 's1') q.current.squad1[p.i] = v; else if (p.where === 's2') q.current.squad2[p.i] = v; else q.queue[p.i] = v; };
+        const va = get(pa), vb = get(pb);
+        // squads hold plain names; the queue holds {name, joinedAt} objects
+        const asName = v => (typeof v === 'string' ? v : v.name);
+        const toSlot = (p, name, orig) => (p.where === 'q' ? { name, joinedAt: (typeof orig === 'object' ? orig.joinedAt : Date.now()) } : name);
+        set(pa, toSlot(pa, asName(vb), va));
+        set(pb, toSlot(pb, asName(va), vb));
+        if (q.current) await rescoreQueueCurrent(env, q);
+        await saveQueue(env, q);
+        return jsonResponse({ ok: true, ...publicQueue(q) }, 200, origin);
+      } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
     }
 
     // ── GET /history ─────────────────────────────────────────────────────
