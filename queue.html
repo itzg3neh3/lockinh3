@@ -307,6 +307,8 @@ async function leaveQueue(name){
 // ── Render ──
 function applyState(s){
   if(!s||!Array.isArray(s.queue))return;
+  // Ignore an older snapshot arriving after a newer one (stale edge cache) so check-ins don't flicker away
+  if(s.updatedAt&&S.updatedAt&&s.updatedAt<S.updatedAt&&Date.now()-S.updatedAt<120000)return;
   S=s;render();
 }
 function render(){

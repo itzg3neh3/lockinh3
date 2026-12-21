@@ -630,9 +630,17 @@ function cleanQueueName(raw) {
   return String(raw || '').replace(/[\u0000-\u001f<>]/g, '').replace(/\s+/g, ' ').trim().slice(0, 24);
 }
 
-async function loadQueue(env) {
+function kvQueueStore(env) {
+  return {
+    get: () => env.REPORTS.get(QUEUE_KEY),
+    put: raw => env.REPORTS.put(QUEUE_KEY, raw, { expirationTtl: QUEUE_RECORD_TTL }),
+  };
+}
+
+async function loadQueue(env, store) {
+  store = store || kvQueueStore(env);
   let q = null;
-  try { const raw = await env.REPORTS.get(QUEUE_KEY); if (raw) q = JSON.parse(raw); } catch (e) { q = null; }
+  try { const raw = await store.get(); if (raw) q = JSON.parse(raw); } catch (e) { q = null; }
   if (!q || !Array.isArray(q.queue)) q = { queue: [], current: null, version: 0 };
   const cutoff = Date.now() - QUEUE_MAX_AGE_MS;
   q.queue = q.queue.filter(p => p && p.name && p.joinedAt > cutoff);
@@ -640,10 +648,11 @@ async function loadQueue(env) {
   return q;
 }
 
-async function saveQueue(env, q) {
+async function saveQueue(env, q, store) {
+  store = store || kvQueueStore(env);
   q.version = (q.version || 0) + 1;
   q.updatedAt = Date.now();
-  await env.REPORTS.put(QUEUE_KEY, JSON.stringify(q), { expirationTtl: QUEUE_RECORD_TTL });
+  await store.put(JSON.stringify(q));
 }
 
 function publicQueue(q) {
@@ -955,6 +964,151 @@ function locateQueuePlayer(q, name) {
   }
   const qi = q.queue.findIndex(p => m(p.name)); if (qi >= 0) return { where: 'q', i: qi };
   return null;
+}
+
+async function handleQueueRoute({ request, url, env, ctx, origin, store, isAdmin }) {
+    if (request.method === 'GET' && url.pathname === '/queue') {
+      try { return jsonResponse(publicQueue(await loadQueue(env, store)), 200, origin); }
+      catch (err) { return jsonResponse({ error: err.message }, 500, origin); }
+    }
+
+    if (request.method === 'POST' && url.pathname === '/queue/join') {
+      try {
+        const body = await request.json();
+        const name = cleanQueueName(body.name);
+        if (!name || !normalizeName(name)) throw new Error('Pick or type a gamertag first');
+        const q = await loadQueue(env, store);
+        if (q.queue.some(p => normalizeName(p.name) === normalizeName(name))) {
+          return jsonResponse({ error: `${name} is already checked in`, alreadyIn: true, ...publicQueue(q) }, 409, origin);
+        }
+        if (q.queue.length >= QUEUE_MAX_LEN) throw new Error('The queue is full right now');
+        q.queue.push({ name, joinedAt: Date.now() });
+        let generated = false;
+        if (q.queue.length >= QUEUE_SIZE) { await generateQueueSquads(env, q); generated = true; }
+        await saveQueue(env, q, store);
+        if (generated) ctx.waitUntil(postSquadsToDiscord(env, q));
+        return jsonResponse({ ok: true, generated, ...publicQueue(q) }, 200, origin);
+      } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
+    }
+
+    if (request.method === 'POST' && url.pathname === '/queue/leave') {
+      try {
+        const { name } = await request.json();
+        const k = normalizeName(cleanQueueName(name));
+        const q = await loadQueue(env, store);
+        q.queue = q.queue.filter(p => normalizeName(p.name) !== k);
+        await saveQueue(env, q, store);
+        return jsonResponse({ ok: true, ...publicQueue(q) }, 200, origin);
+      } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
+    }
+
+    // Maps for the current squads (4v4): generate the whole series, tweak single games, or
+    // finish the series (clears the squads and maps so the page is ready for a fresh check-in).
+    if (request.method === 'POST' && url.pathname === '/queue/maps/generate') {
+      try {
+        const { bo } = await request.json();
+        const n = MG_BO_OPTIONS.includes(Number(bo)) ? Number(bo) : 5;
+        const q = await loadQueue(env, store);
+        if (!q.current) throw new Error('Generate squads first');
+        q.current.maps = { bo: n, games: mgBuild4v4(n), generatedAt: Date.now() };
+        await saveQueue(env, q, store);
+        return jsonResponse({ ok: true, ...publicQueue(q) }, 200, origin);
+      } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
+    }
+
+    if (request.method === 'POST' && url.pathname === '/queue/maps/edit') {
+      try {
+        const { index, gametype, mapName } = await request.json();
+        const q = await loadQueue(env, store);
+        if (!q.current || !q.current.maps) throw new Error('No maps generated yet');
+        const g = q.current.maps.games[Number(index)];
+        if (!g) throw new Error('No such game');
+        if (!MG_GAMETYPES.includes(gametype)) throw new Error('Unknown gametype');
+        const valid = mgMapsFor(gametype);
+        if (!valid.includes(mapName)) throw new Error(`${mapName} isn't available for ${gametype}`);
+        g.gametype = gametype; g.mapName = mapName;
+        mgRecompute(q.current.maps.games);
+        await saveQueue(env, q, store);
+        return jsonResponse({ ok: true, ...publicQueue(q) }, 200, origin);
+      } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
+    }
+
+    if (request.method === 'POST' && url.pathname === '/queue/finish') {
+      try {
+        const q = await loadQueue(env, store);
+        q.current = null;
+        await saveQueue(env, q, store);
+        return jsonResponse({ ok: true, ...publicQueue(q) }, 200, origin);
+      } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
+    }
+
+    if (request.method === 'POST' && url.pathname === '/queue/remove') {
+      if (!isAdmin) return jsonResponse({ error: 'Unauthorized' }, 401, origin);
+      try {
+        const { name } = await request.json();
+        const k = normalizeName(cleanQueueName(name));
+        const q = await loadQueue(env, store);
+        q.queue = q.queue.filter(p => normalizeName(p.name) !== k);
+        await saveQueue(env, q, store);
+        return jsonResponse({ ok: true, ...publicQueue(q) }, 200, origin);
+      } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
+    }
+
+    if (request.method === 'POST' && url.pathname === '/queue/clear') {
+      if (!isAdmin) return jsonResponse({ error: 'Unauthorized' }, 401, origin);
+      try {
+        const { scope } = await request.json();
+        const q = await loadQueue(env, store);
+        if (scope === 'squads' || scope === 'all') q.current = null;
+        if (scope === 'queue' || scope === 'all') q.queue = [];
+        await saveQueue(env, q, store);
+        return jsonResponse({ ok: true, ...publicQueue(q) }, 200, origin);
+      } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
+    }
+
+    // Swap two players: squad <-> squad, squad <-> someone in the queue, or queue order.
+    if (request.method === 'POST' && url.pathname === '/queue/swap') {
+      if (!isAdmin) return jsonResponse({ error: 'Unauthorized' }, 401, origin);
+      try {
+        const { a, b } = await request.json();
+        const q = await loadQueue(env, store);
+        const pa = locateQueuePlayer(q, a), pb = locateQueuePlayer(q, b);
+        if (!pa || !pb) throw new Error('One of those players is no longer in the queue or squads');
+        if (pa.where === pb.where && pa.i === pb.i) throw new Error('Pick two different players');
+        const get = p => p.where === 's1' ? q.current.squad1[p.i] : p.where === 's2' ? q.current.squad2[p.i] : q.queue[p.i];
+        const set = (p, v) => { if (p.where === 's1') q.current.squad1[p.i] = v; else if (p.where === 's2') q.current.squad2[p.i] = v; else q.queue[p.i] = v; };
+        const va = get(pa), vb = get(pb);
+        // squads hold plain names; the queue holds {name, joinedAt} objects
+        const asName = v => (typeof v === 'string' ? v : v.name);
+        const toSlot = (p, name, orig) => (p.where === 'q' ? { name, joinedAt: (typeof orig === 'object' ? orig.joinedAt : Date.now()) } : name);
+        set(pa, toSlot(pa, asName(vb), va));
+        set(pb, toSlot(pb, asName(va), vb));
+        if (q.current) await rescoreQueueCurrent(env, q);
+        await saveQueue(env, q, store);
+        return jsonResponse({ ok: true, ...publicQueue(q) }, 200, origin);
+      } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
+    }
+  return null;
+}
+
+// Durable Object: single instance holds the queue, requests are processed strictly one at a time.
+export class QueueRoom {
+  constructor(state, env) { this.state = state; this.env = env; this.chain = Promise.resolve(); }
+  fetch(request) {
+    const run = this.chain.then(() => this._handle(request));
+    this.chain = run.catch(() => {});
+    return run;
+  }
+  async _handle(request) {
+    const url = new URL(request.url);
+    const origin = request.headers.get('X-Queue-Origin') || null;
+    const isAdmin = request.headers.get('X-Queue-Admin') === '1';
+    const storage = this.state.storage;
+    const store = { get: () => storage.get('q'), put: raw => storage.put('q', raw) };
+    const ctx = { waitUntil: p => this.state.waitUntil(p) };
+    const res = await handleQueueRoute({ request, url, env: this.env, ctx, origin, store, isAdmin });
+    return res || jsonResponse({ error: 'Not found' }, 404, origin);
+  }
 }
 
 export default {
@@ -1857,128 +2011,23 @@ export default {
     }
 
     // ── Series queue ─────────────────────────────────────────────────────
-    // GET /queue, POST /queue/join, POST /queue/leave are open to anyone on the site.
-    // swap / remove / clear need the admin token.
-    if (request.method === 'GET' && url.pathname === '/queue') {
-      try { return jsonResponse(publicQueue(await loadQueue(env)), 200, origin); }
-      catch (err) { return jsonResponse({ error: err.message }, 500, origin); }
-    }
-
-    if (request.method === 'POST' && url.pathname === '/queue/join') {
-      try {
-        const body = await request.json();
-        const name = cleanQueueName(body.name);
-        if (!name || !normalizeName(name)) throw new Error('Pick or type a gamertag first');
-        const q = await loadQueue(env);
-        if (q.queue.some(p => normalizeName(p.name) === normalizeName(name))) {
-          return jsonResponse({ error: `${name} is already checked in`, alreadyIn: true, ...publicQueue(q) }, 409, origin);
-        }
-        if (q.queue.length >= QUEUE_MAX_LEN) throw new Error('The queue is full right now');
-        q.queue.push({ name, joinedAt: Date.now() });
-        let generated = false;
-        if (q.queue.length >= QUEUE_SIZE) { await generateQueueSquads(env, q); generated = true; }
-        await saveQueue(env, q);
-        if (generated) ctx.waitUntil(postSquadsToDiscord(env, q));
-        return jsonResponse({ ok: true, generated, ...publicQueue(q) }, 200, origin);
-      } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
-    }
-
-    if (request.method === 'POST' && url.pathname === '/queue/leave') {
-      try {
-        const { name } = await request.json();
-        const k = normalizeName(cleanQueueName(name));
-        const q = await loadQueue(env);
-        q.queue = q.queue.filter(p => normalizeName(p.name) !== k);
-        await saveQueue(env, q);
-        return jsonResponse({ ok: true, ...publicQueue(q) }, 200, origin);
-      } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
-    }
-
-    // Maps for the current squads (4v4): generate the whole series, tweak single games, or
-    // finish the series (clears the squads and maps so the page is ready for a fresh check-in).
-    if (request.method === 'POST' && url.pathname === '/queue/maps/generate') {
-      try {
-        const { bo } = await request.json();
-        const n = MG_BO_OPTIONS.includes(Number(bo)) ? Number(bo) : 5;
-        const q = await loadQueue(env);
-        if (!q.current) throw new Error('Generate squads first');
-        q.current.maps = { bo: n, games: mgBuild4v4(n), generatedAt: Date.now() };
-        await saveQueue(env, q);
-        return jsonResponse({ ok: true, ...publicQueue(q) }, 200, origin);
-      } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
-    }
-
-    if (request.method === 'POST' && url.pathname === '/queue/maps/edit') {
-      try {
-        const { index, gametype, mapName } = await request.json();
-        const q = await loadQueue(env);
-        if (!q.current || !q.current.maps) throw new Error('No maps generated yet');
-        const g = q.current.maps.games[Number(index)];
-        if (!g) throw new Error('No such game');
-        if (!MG_GAMETYPES.includes(gametype)) throw new Error('Unknown gametype');
-        const valid = mgMapsFor(gametype);
-        if (!valid.includes(mapName)) throw new Error(`${mapName} isn't available for ${gametype}`);
-        g.gametype = gametype; g.mapName = mapName;
-        mgRecompute(q.current.maps.games);
-        await saveQueue(env, q);
-        return jsonResponse({ ok: true, ...publicQueue(q) }, 200, origin);
-      } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
-    }
-
-    if (request.method === 'POST' && url.pathname === '/queue/finish') {
-      try {
-        const q = await loadQueue(env);
-        q.current = null;
-        await saveQueue(env, q);
-        return jsonResponse({ ok: true, ...publicQueue(q) }, 200, origin);
-      } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
-    }
-
-    if (request.method === 'POST' && url.pathname === '/queue/remove') {
-      if (!await validateAdminToken(request, env)) return jsonResponse({ error: 'Unauthorized' }, 401, origin);
-      try {
-        const { name } = await request.json();
-        const k = normalizeName(cleanQueueName(name));
-        const q = await loadQueue(env);
-        q.queue = q.queue.filter(p => normalizeName(p.name) !== k);
-        await saveQueue(env, q);
-        return jsonResponse({ ok: true, ...publicQueue(q) }, 200, origin);
-      } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
-    }
-
-    if (request.method === 'POST' && url.pathname === '/queue/clear') {
-      if (!await validateAdminToken(request, env)) return jsonResponse({ error: 'Unauthorized' }, 401, origin);
-      try {
-        const { scope } = await request.json();
-        const q = await loadQueue(env);
-        if (scope === 'squads' || scope === 'all') q.current = null;
-        if (scope === 'queue' || scope === 'all') q.queue = [];
-        await saveQueue(env, q);
-        return jsonResponse({ ok: true, ...publicQueue(q) }, 200, origin);
-      } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
-    }
-
-    // Swap two players: squad <-> squad, squad <-> someone in the queue, or queue order.
-    if (request.method === 'POST' && url.pathname === '/queue/swap') {
-      if (!await validateAdminToken(request, env)) return jsonResponse({ error: 'Unauthorized' }, 401, origin);
-      try {
-        const { a, b } = await request.json();
-        const q = await loadQueue(env);
-        const pa = locateQueuePlayer(q, a), pb = locateQueuePlayer(q, b);
-        if (!pa || !pb) throw new Error('One of those players is no longer in the queue or squads');
-        if (pa.where === pb.where && pa.i === pb.i) throw new Error('Pick two different players');
-        const get = p => p.where === 's1' ? q.current.squad1[p.i] : p.where === 's2' ? q.current.squad2[p.i] : q.queue[p.i];
-        const set = (p, v) => { if (p.where === 's1') q.current.squad1[p.i] = v; else if (p.where === 's2') q.current.squad2[p.i] = v; else q.queue[p.i] = v; };
-        const va = get(pa), vb = get(pb);
-        // squads hold plain names; the queue holds {name, joinedAt} objects
-        const asName = v => (typeof v === 'string' ? v : v.name);
-        const toSlot = (p, name, orig) => (p.where === 'q' ? { name, joinedAt: (typeof orig === 'object' ? orig.joinedAt : Date.now()) } : name);
-        set(pa, toSlot(pa, asName(vb), va));
-        set(pb, toSlot(pb, asName(va), vb));
-        if (q.current) await rescoreQueueCurrent(env, q);
-        await saveQueue(env, q);
-        return jsonResponse({ ok: true, ...publicQueue(q) }, 200, origin);
-      } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
+    // All queue routes run inside ONE Durable Object (strongly consistent, one request at a time)
+    // when the QUEUE_ROOM binding exists. Without it they fall back to KV (can lose simultaneous check-ins).
+    if (url.pathname === '/queue' || url.pathname.startsWith('/queue/')) {
+      const isAdmin = url.pathname === '/queue' ? false : await validateAdminToken(request, env);
+      if (env.QUEUE_ROOM) {
+        try {
+          const stub = env.QUEUE_ROOM.get(env.QUEUE_ROOM.idFromName('4v4'));
+          const body = request.method === 'GET' ? undefined : await request.text();
+          const res = await stub.fetch(new Request('https://queue.internal' + url.pathname, {
+            method: request.method, body,
+            headers: { 'Content-Type': 'application/json', 'X-Queue-Origin': origin || '', 'X-Queue-Admin': isAdmin ? '1' : '0' },
+          }));
+          return res;
+        } catch (err) { return jsonResponse({ error: 'Queue unavailable: ' + err.message }, 500, origin); }
+      }
+      const res = await handleQueueRoute({ request, url, env, ctx, origin, store: kvQueueStore(env), isAdmin });
+      if (res) return res;
     }
 
     // ── GET /history ─────────────────────────────────────────────────────

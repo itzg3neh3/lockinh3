@@ -13,6 +13,15 @@ command = "node scripts/build-assets.mjs"
 binding = "REPORTS"
 id = "c169e383eb3e4392abe19149be406650"
 
+# Series queue: one Durable Object keeps check-ins consistent (KV can lose simultaneous joins).
+[[durable_objects.bindings]]
+name = "QUEUE_ROOM"
+class_name = "QueueRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["QueueRoom"]
+
 [[routes]]
 pattern = "lockinh3.com"
 custom_domain = true
