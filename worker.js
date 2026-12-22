@@ -1342,7 +1342,8 @@ export default {
           return jsonResponse({ exists: !!(await env.REPORTS.get('ogm:' + id)) }, 200, origin);
         }
         if (request.method === 'POST') {
-          if (await env.REPORTS.get('ogm:' + id)) return jsonResponse({ ok: true, exists: true }, 200, origin);
+          const replace = url.searchParams.get('replace') === '1';
+          if (!replace && await env.REPORTS.get('ogm:' + id)) return jsonResponse({ ok: true, exists: true }, 200, origin);
           if (!(await env.REPORTS.get(id))) return jsonResponse({ error: 'Report not found' }, 404, origin);
           const buf = await request.arrayBuffer();
           if (buf.byteLength < 1000 || buf.byteLength > OG_MAX_BYTES) throw new Error('Image size not accepted');

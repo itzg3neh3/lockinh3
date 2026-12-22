@@ -1087,17 +1087,19 @@ async function buildSeriesImage(rawGames,mode){
   c.strokeStyle='rgba(94,225,255,0.6)';c.lineWidth=3;[[14,14,1,1],[W-14,14,-1,1],[14,H-14,1,-1],[W-14,H-14,-1,-1]].forEach(([cx0,cy0,dx,dy])=>{c.beginPath();c.moveTo(cx0,cy0+dy*40);c.lineTo(cx0,cy0);c.lineTo(cx0+dx*40,cy0);c.stroke();});
   return await new Promise(res=>cv.toBlob(b=>res(b),'image/png'));
 }
-async function uploadSeriesImage(id,games,mode){
+async function uploadSeriesImage(id,games,mode,replace){
   const blob=await buildSeriesImage(games,mode);if(!blob)return false;
-  const r=await fetch(WORKER_URL+'/report-image?id='+encodeURIComponent(id),{method:'POST',headers:{'Content-Type':'image/png'},body:blob});
+  const r=await fetch(WORKER_URL+'/report-image?id='+encodeURIComponent(id)+(replace?'&replace=1':''),{method:'POST',headers:{'Content-Type':'image/png'},body:blob});
   return r.ok;
 }
 // Older reports have no picture yet: whoever opens the link first draws and uploads it.
 async function ensureSeriesImage(id,games,mode){
   try{
+    // Opening a report link with &refresh=1 redraws its preview image with the current design.
+    const force=new URLSearchParams(window.location.search).get('refresh')==='1';
     const r=await fetch(WORKER_URL+'/report-image?id='+encodeURIComponent(id));if(!r.ok)return;
-    if((await r.json()).exists)return;
-    await uploadSeriesImage(id,games,mode);
+    if(!force&&(await r.json()).exists)return;
+    await uploadSeriesImage(id,games,mode,force);
   }catch(e){}
 }
 document.getElementById('shareBtn').addEventListener('click',async()=>{
