@@ -1025,6 +1025,128 @@ async function serveReportImage(request, env, id) {
 }
 
 
+// ── Discord bot (slash commands + buttons through Discord's HTTP "interactions" endpoint) ──────────
+// Discord POSTs every click/command to /discord/interactions. The Worker checks Discord's signature,
+// then hands the interaction to the same QueueRoom Durable Object that runs the website queue, so the
+// site and the channel always show the same queue. Needs secrets DISCORD_PUBLIC_KEY, DISCORD_APP_ID and
+// DISCORD_BOT_TOKEN. Run /queue (admins) in the channel you want to use.
+const DC_API = 'https://discord.com/api/v10';
+
+function dcHexToBytes(hex) {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
+  return out;
+}
+
+async function verifyDiscordSignature(request, bodyText, env) {
+  const sig = request.headers.get('X-Signature-Ed25519');
+  const ts = request.headers.get('X-Signature-Timestamp');
+  if (!sig || !ts || !env.DISCORD_PUBLIC_KEY) return false;
+  try {
+    const keyBytes = dcHexToBytes(env.DISCORD_PUBLIC_KEY);
+    let key;
+    try { key = await crypto.subtle.importKey('raw', keyBytes, { name: 'Ed25519' }, false, ['verify']); }
+    catch (e) { key = await crypto.subtle.importKey('raw', keyBytes, { name: 'NODE-ED25519', namedCurve: 'NODE-ED25519' }, false, ['verify']); }
+    return await crypto.subtle.verify(key.algorithm.name, key, dcHexToBytes(sig), new TextEncoder().encode(ts + bodyText));
+  } catch (e) { return false; }
+}
+
+async function dcApi(env, method, path, body) {
+  const r = await fetch(DC_API + path, {
+    method,
+    headers: { 'Authorization': 'Bot ' + env.DISCORD_BOT_TOKEN, 'Content-Type': 'application/json' },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (!r.ok) {
+    const t = await r.text().catch(() => '');
+    const e = new Error(`Discord ${r.status}: ${t.slice(0, 200)}`); e.status = r.status; throw e;
+  }
+  return r.status === 204 ? null : r.json();
+}
+
+const DC_COMMANDS = [
+  { name: 'queue', description: 'Post the live check-in queue in this channel (admins)', type: 1, dm_permission: false, default_member_permissions: '32' },
+  { name: 'join', description: 'Check in for the next series', type: 1, dm_permission: false },
+  { name: 'leave', description: 'Leave the check-in queue', type: 1, dm_permission: false },
+  { name: 'mytag', description: 'Set the gamertag the queue uses for you', type: 1, dm_permission: false,
+    options: [{ type: 3, name: 'gamertag', description: 'Your gamertag', required: true, autocomplete: true }] },
+];
+
+const dcBtn = (label, id, style, extra) => ({ type: 2, label, custom_id: id, style, ...(extra || {}) });
+const dcRow = comps => ({ type: 1, components: comps });
+const dcEphemeral = (content, components) => ({ type: 4, data: { content, flags: 64, allowed_mentions: { parse: [] }, ...(components ? { components } : {}) } });
+
+function dcQueueMessage(q) {
+  const need = votesNeeded(q);
+  const lines = q.queue.map((p, i) => {
+    const voters = ((q.votes || {})[normalizeName(p.name)] || []).length;
+    return `**${i + 1}.** ${discordEscape(p.name)} — waiting <t:${Math.floor(p.joinedAt / 1000)}:R>${voters ? ` · 🗳️ ${voters}/${need} votes out` : ''}`;
+  });
+  return {
+    allowed_mentions: { parse: [] },
+    embeds: [{
+      title: q.current ? '⏳ In For Next Series' : '🔒 Lock in H3 — 4v4 Check-In',
+      description: (lines.join('\n') || '*Nobody is checked in yet — hit **Join**!*').slice(0, 3800),
+      color: 0x5ee1ff,
+      footer: { text: `${q.queue.length}/${QUEUE_SIZE} checked in · squads are generated at ${QUEUE_SIZE}` },
+    }],
+    components: [dcRow([
+      dcBtn('Join', 'q:join', 3), dcBtn('Leave', 'q:leave', 4),
+      dcBtn('Vote out', 'q:vote', 2, q.queue.length < 3 ? { disabled: true } : {}),
+      { type: 2, label: 'Website', style: 5, url: `${SITE_ORIGIN}/queue.html` },
+    ])],
+  };
+}
+
+function dcSquadsMessage(q) {
+  const c = q.current;
+  const line = n => {
+    const m = (c.meta || {})[n] || {};
+    return `${m.captain ? '👑 ' : ''}**${discordEscape(n)}**${m.neutral ? ' · New' : m.role ? ' · ' + m.role : ''}`;
+  };
+  const fields = [
+    { name: '🔴 Squad 1 (Red)', value: c.squad1.map(line).join('\n').slice(0, 1000) || '—', inline: true },
+    { name: '🔵 Squad 2 (Blue)', value: c.squad2.map(line).join('\n').slice(0, 1000) || '—', inline: true },
+  ];
+  if (c.maps && c.maps.games) {
+    fields.push({ name: `🗺️ Maps — Best of ${c.maps.bo}`, value: c.maps.games.map((g, i) => `${i + 1}. ${g.mapName} — ${g.gametype}${g.isRepeat ? ' (repeat)' : ''}`).join('\n').slice(0, 1000) });
+  }
+  if (q.queue.length) fields.push({ name: 'In for next series', value: q.queue.map(p => discordEscape(p.name)).join(', ').slice(0, 1000) });
+  const status = c.approved ? '✅ **Approved**' : '⚠️ **Not approved yet** — swap players if needed, then hit **Approve**.';
+  const mapsSelect = { type: 3, custom_id: 's:maps', placeholder: c.maps ? '🗺️ Reroll maps…' : '🗺️ Generate maps…', options: MG_BO_OPTIONS.map(n => ({ label: `Best of ${n}`, value: String(n) })) };
+  const buttons = c.approved
+    ? [dcBtn('Series done · new check-in', 's:finish', 4)]
+    : [dcBtn('Swap players', 's:swap', 2), dcBtn('✅ Approve squads', 's:approve', 3), dcBtn('Series done', 's:finish', 4)];
+  return {
+    allowed_mentions: { parse: [] },
+    embeds: [{
+      title: '🔒 Lock in H3 — 4v4 Squads',
+      description: `${c.balanceLabel || 'Squads generated'}${typeof c.gapPct === 'number' ? ` (${c.gapPct.toFixed(1)}% gap)` : ''}\n${status}`,
+      color: c.approved ? 0x4ade80 : 0xfbbf24,
+      fields,
+      timestamp: new Date(c.createdAt).toISOString(),
+      footer: { text: 'Anyone in the channel can swap or approve' },
+    }],
+    components: [dcRow(buttons), dcRow([mapsSelect])],
+  };
+}
+
+async function dcMatchTag(env, display) {
+  const k = normalizeName(cleanQueueName(display));
+  if (!k) return null;
+  const lb = await sqLoadLeaderboard(env);
+  for (const p of Object.values(lb)) { const n = p && (p.displayName || p.name); if (n && normalizeName(n) === k) return n; }
+  return null;
+}
+async function dcTagChoices(env, typed) {
+  const t = String(typed || '').toLowerCase();
+  const lb = await sqLoadLeaderboard(env);
+  const names = Object.values(lb).map(p => p && p.displayName).filter(Boolean);
+  const starts = names.filter(n => n.toLowerCase().startsWith(t)), has = names.filter(n => !n.toLowerCase().startsWith(t) && n.toLowerCase().includes(t));
+  return [...starts.sort(), ...has.sort()].slice(0, 25).map(n => ({ name: n.slice(0, 100), value: n.slice(0, 100) }));
+}
+
+
 async function handleQueueRoute({ request, url, env, ctx, origin, store, isAdmin }) {
     if (request.method === 'GET' && url.pathname === '/queue') {
       try { return jsonResponse(publicQueue(await loadQueue(env, store)), 200, origin); }
@@ -1129,7 +1251,7 @@ async function handleQueueRoute({ request, url, env, ctx, origin, store, isAdmin
         q.current.approved = true;
         q.current.approvedAt = Date.now();
         await saveQueue(env, q, store);
-        ctx.waitUntil(postSquadsToDiscord(env, q));
+        if (!ctx.botActive) ctx.waitUntil(postSquadsToDiscord(env, q));
         return jsonResponse({ ok: true, ...publicQueue(q) }, 200, origin);
       } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
     }
@@ -1197,23 +1319,204 @@ async function handleQueueRoute({ request, url, env, ctx, origin, store, isAdmin
 
 // Durable Object: single instance holds the queue, requests are processed strictly one at a time.
 export class QueueRoom {
-  constructor(state, env) { this.state = state; this.env = env; this.chain = Promise.resolve(); }
+  constructor(state, env) {
+    this.state = state; this.env = env;
+    this.chain = Promise.resolve(); this.syncChain = Promise.resolve();
+    const storage = state.storage;
+    this.store = { get: () => storage.get('q'), put: raw => storage.put('q', raw) };
+  }
   fetch(request) {
     const run = this.chain.then(() => this._handle(request));
     this.chain = run.catch(() => {});
     return run;
   }
+  _ctx(botActive) { return { waitUntil: p => this.state.waitUntil(p), botActive: !!botActive }; }
   async _handle(request) {
     const url = new URL(request.url);
     const origin = request.headers.get('X-Queue-Origin') || null;
     const isAdmin = request.headers.get('X-Queue-Admin') === '1';
-    const storage = this.state.storage;
-    const store = { get: () => storage.get('q'), put: raw => storage.put('q', raw) };
-    const ctx = { waitUntil: p => this.state.waitUntil(p) };
-    const res = await handleQueueRoute({ request, url, env: this.env, ctx, origin, store, isAdmin });
+    if (url.pathname === '/discord/interaction') {
+      try { return await this._discord(request); }
+      catch (e) { console.log('Discord interaction failed:', e && e.message); return dcJson(dcEphemeral('Something went wrong — try again in a moment.')); }
+    }
+    const dc = await this.state.storage.get('dc');
+    const botActive = !!(this.env.DISCORD_BOT_TOKEN && dc && dc.channelId);
+    const res = await handleQueueRoute({ request, url, env: this.env, ctx: this._ctx(botActive), origin, store: this.store, isAdmin });
+    if (res && request.method === 'POST' && res.ok && botActive) this._scheduleSync();
     return res || jsonResponse({ error: 'Not found' }, 404, origin);
   }
+
+  // ── Discord ──
+  _scheduleSync() {
+    this.syncChain = this.syncChain.then(() => this._sync()).catch(e => console.log('Discord sync failed:', e && e.message));
+    this.state.waitUntil(this.syncChain);
+  }
+  async _sync() {
+    const env = this.env, storage = this.state.storage;
+    if (!env.DISCORD_BOT_TOKEN) return;
+    const dc = await storage.get('dc');
+    if (!dc || !dc.channelId) return;
+    const q = await loadQueue(env, this.store);
+    const post = async payload => dcApi(env, 'POST', `/channels/${dc.channelId}/messages`, payload);
+    const edit = async (id, payload) => dcApi(env, 'PATCH', `/channels/${dc.channelId}/messages/${id}`, payload);
+    let dirty = false;
+    try { await edit(dc.queueMsgId, dcQueueMessage(q)); }
+    catch (e) { if (e.status === 404) { const m = await post(dcQueueMessage(q)); dc.queueMsgId = m.id; dirty = true; } else throw e; }
+    if (q.current) {
+      const payload = dcSquadsMessage(q);
+      if (dc.squadsFor !== q.current.id || !dc.squadsMsgId) {
+        const m = await post(payload); dc.squadsMsgId = m.id; dc.squadsFor = q.current.id; dirty = true;
+      } else {
+        try { await edit(dc.squadsMsgId, payload); }
+        catch (e) { if (e.status === 404) { const m = await post(payload); dc.squadsMsgId = m.id; dirty = true; } else throw e; }
+      }
+    } else if (dc.squadsMsgId) {
+      try { await edit(dc.squadsMsgId, { content: '*Series finished.*', components: [] }); } catch (e) { /* message gone */ }
+      dc.squadsMsgId = null; dc.squadsFor = null; dirty = true;
+    }
+    if (dirty) await storage.put('dc', dc);
+  }
+  async _route(path, body, isAdmin) {
+    const dc = await this.state.storage.get('dc');
+    const request = new Request('https://queue.internal' + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+    const res = await handleQueueRoute({ request, url: new URL(request.url), env: this.env, ctx: this._ctx(!!(dc && dc.channelId)), origin: null, store: this.store, isAdmin: !!isAdmin });
+    const json = res ? await res.json().catch(() => ({})) : { error: 'Not found' };
+    if (res && res.ok) this._scheduleSync();
+    return { ok: !!(res && res.ok), status: res ? res.status : 404, json };
+  }
+  async _users() { return (await this.state.storage.get('dcusers')) || {}; }
+  async _setTag(uid, tag) { const u = await this._users(); u[uid] = tag; await this.state.storage.put('dcusers', u); }
+
+  async _discord(request) {
+    const it = await request.json();
+    const user = (it.member && it.member.user) || it.user || {};
+    const uid = user.id;
+    const display = (it.member && it.member.nick) || user.global_name || user.username || '';
+    const T = it.type;
+    const ack = text => (T === 3 ? { type: 6 } : dcEphemeral(text));
+    const fail = (r, fallback) => dcEphemeral('⚠️ ' + ((r && r.json && r.json.error) || fallback || 'That did not work.'));
+    const tagPrompt = () => {
+      const clean = cleanQueueName(display);
+      if (!clean) return this._modal();
+      return dcJson(dcEphemeral(`I couldn't match **${discordEscape(clean)}** to a gamertag on the leaderboard. Join as **${discordEscape(clean)}**, or use a different tag?`, [dcRow([
+        dcBtn(`Join as ${clean}`.slice(0, 80), ('q:tag:ok:' + clean).slice(0, 100), 3), dcBtn('Use a different tag', 'q:tag:pick', 2)])]));
+    };
+    const join = async () => {
+      const users = await this._users();
+      let tag = users[uid];
+      if (!tag) { tag = await dcMatchTag(this.env, display); if (tag) await this._setTag(uid, tag); else return tagPrompt(); }
+      const r = await this._route('/queue/join', { name: tag });
+      return dcJson(r.ok ? ack(`✅ You're checked in as **${discordEscape(tag)}**.`) : fail(r));
+    };
+    const leave = async () => {
+      const tag = (await this._users())[uid];
+      if (!tag) return dcJson(dcEphemeral("You're not checked in."));
+      const r = await this._route('/queue/leave', { name: tag });
+      return dcJson(r.ok ? ack('👋 You left the queue.') : fail(r));
+    };
+
+    // slash commands
+    if (T === 2) {
+      const name = it.data && it.data.name;
+      if (name === 'queue') {
+        const q = await loadQueue(this.env, this.store);
+        const old = await this.state.storage.get('dc');
+        const m = await dcApi(this.env, 'POST', `/channels/${it.channel_id}/messages`, dcQueueMessage(q));
+        await this.state.storage.put('dc', { channelId: it.channel_id, queueMsgId: m.id, squadsMsgId: null, squadsFor: null });
+        if (old && old.queueMsgId) { try { await dcApi(this.env, 'DELETE', `/channels/${old.channelId}/messages/${old.queueMsgId}`); } catch (e) { /* ignore */ } }
+        if (q.current) this._scheduleSync();
+        return dcJson(dcEphemeral('✅ Queue posted. The bot will keep it up to date in this channel.'));
+      }
+      if (name === 'join') return join();
+      if (name === 'leave') return leave();
+      if (name === 'mytag') {
+        const opt = ((it.data.options || []).find(o => o.name === 'gamertag') || {}).value;
+        const tag = cleanQueueName(opt);
+        if (!tag) return dcJson(dcEphemeral('Type your gamertag.'));
+        const match = await dcMatchTag(this.env, tag);
+        await this._setTag(uid, match || tag);
+        return dcJson(dcEphemeral(`✅ The queue will use **${discordEscape(match || tag)}** for you.${match ? '' : " (That tag isn't on the leaderboard yet — fine for new players.)"}`));
+      }
+      return dcJson(dcEphemeral('Unknown command.'));
+    }
+    // autocomplete
+    if (T === 4) {
+      const focused = ((it.data.options || []).find(o => o.focused) || {}).value || '';
+      return dcJson({ type: 8, data: { choices: await dcTagChoices(this.env, focused) } });
+    }
+    // modal
+    if (T === 5 && it.data.custom_id === 'q:tagModal') {
+      const val = it.data.components[0].components[0].value;
+      const clean = cleanQueueName(val);
+      if (!clean) return dcJson(dcEphemeral('Type your gamertag.'));
+      const tag = (await dcMatchTag(this.env, clean)) || clean;
+      await this._setTag(uid, tag);
+      const r = await this._route('/queue/join', { name: tag });
+      return dcJson(r.ok ? dcEphemeral(`✅ You're in as **${discordEscape(tag)}**. Change it anytime with /mytag.`) : fail(r));
+    }
+    // buttons + selects
+    if (T === 3) {
+      const id = it.data.custom_id || '';
+      const values = it.data.values || [];
+      if (id === 'q:join') return join();
+      if (id === 'q:leave') return leave();
+      if (id.startsWith('q:tag:ok:')) {
+        const tag = cleanQueueName(id.slice('q:tag:ok:'.length));
+        if (!tag) return dcJson(dcEphemeral('Type your gamertag.'));
+        await this._setTag(uid, tag);
+        const r = await this._route('/queue/join', { name: tag });
+        return dcJson(r.ok ? { type: 7, data: { content: `✅ You're in as **${discordEscape(tag)}**. Change it anytime with /mytag.`, components: [] } } : fail(r));
+      }
+      if (id === 'q:tag:pick') return this._modal();
+      if (id === 'q:vote') {
+        const tag = (await this._users())[uid];
+        const q = await loadQueue(this.env, this.store);
+        if (!tag || !q.queue.some(p => normalizeName(p.name) === normalizeName(tag))) return dcJson(dcEphemeral('Only players who are checked in can vote.'));
+        const others = q.queue.filter(p => normalizeName(p.name) !== normalizeName(tag)).slice(0, 25);
+        if (q.queue.length < 3 || !others.length) return dcJson(dcEphemeral('Voting needs at least 3 people in the queue.'));
+        return dcJson(dcEphemeral('Who should be voted out? (Pick again to take your vote back.)', [dcRow([{ type: 3, custom_id: 'q:voteSel', placeholder: 'Choose a player…',
+          options: others.map(p => { const v = ((q.votes || {})[normalizeName(p.name)] || []).length; return { label: p.name.slice(0, 100), value: p.name.slice(0, 100), description: v ? `${v}/${votesNeeded(q)} votes` : undefined }; }) }])]));
+      }
+      if (id === 'q:voteSel') {
+        const tag = (await this._users())[uid];
+        const r = await this._route('/queue/vote', { voter: tag || '', target: values[0] });
+        const msg = r.ok ? (r.json.removed ? `🗳️ ${discordEscape(r.json.removed)} was voted out.` : '🗳️ Vote recorded (or taken back).') : '⚠️ ' + ((r.json && r.json.error) || 'Vote failed.');
+        return dcJson({ type: 7, data: { content: msg, components: [] } });
+      }
+      if (id === 's:approve' || id === 's:finish' || id === 's:maps') {
+        const q = await loadQueue(this.env, this.store);
+        let r;
+        if (id === 's:approve') r = await this._route('/queue/approve', { id: q.current && q.current.id });
+        else if (id === 's:finish') r = await this._route('/queue/finish', {});
+        else r = await this._route('/queue/maps/generate', { bo: Number(values[0]) });
+        return dcJson(r.ok ? { type: 6 } : fail(r));
+      }
+      if (id === 's:swap') {
+        const q = await loadQueue(this.env, this.store);
+        if (!q.current || q.current.approved) return dcJson(dcEphemeral(q.current ? 'Squads are already approved.' : 'There are no squads to swap.'));
+        const all = [...q.current.squad1.map(n => [n, 'Squad 1']), ...q.current.squad2.map(n => [n, 'Squad 2']), ...q.queue.map(p => [p.name, 'Next series'])].slice(0, 25);
+        return dcJson(dcEphemeral('Swap — pick the first player:', [dcRow([{ type: 3, custom_id: 's:swapA', placeholder: 'First player…', options: all.map(([n, w2]) => ({ label: n.slice(0, 100), value: n.slice(0, 100), description: w2 })) }])]));
+      }
+      if (id === 's:swapA') {
+        const a = values[0];
+        const q = await loadQueue(this.env, this.store);
+        if (!q.current || q.current.approved) return dcJson({ type: 7, data: { content: 'Squads changed — start the swap again.', components: [] } });
+        const all = [...q.current.squad1.map(n => [n, 'Squad 1']), ...q.current.squad2.map(n => [n, 'Squad 2']), ...q.queue.map(p => [p.name, 'Next series'])].filter(([n]) => n !== a).slice(0, 25);
+        return dcJson({ type: 7, data: { content: `Swap **${discordEscape(a)}** with…`, components: [dcRow([{ type: 3, custom_id: ('s:swapB:' + a).slice(0, 100), placeholder: 'Second player…', options: all.map(([n, w2]) => ({ label: n.slice(0, 100), value: n.slice(0, 100), description: w2 })) }])] } });
+      }
+      if (id.startsWith('s:swapB:')) {
+        const a = id.slice('s:swapB:'.length), b = values[0];
+        const r = await this._route('/queue/swap', { a, b });
+        return dcJson({ type: 7, data: { content: r.ok ? `✅ Swapped **${discordEscape(a)}** ↔ **${discordEscape(b)}**.` : '⚠️ ' + ((r.json && r.json.error) || 'Swap failed.'), components: [] } });
+      }
+    }
+    return dcJson({ type: 6 });
+  }
+  _modal() {
+    return dcJson({ type: 9, data: { custom_id: 'q:tagModal', title: 'Your gamertag', components: [dcRow([{ type: 4, custom_id: 'tag', label: 'Gamertag (as it shows in game)', style: 1, min_length: 2, max_length: 24, required: true }])] } });
+  }
 }
+function dcJson(obj) { return new Response(JSON.stringify(obj), { status: 200, headers: { 'Content-Type': 'application/json' } }); }
 
 export default {
   async fetch(request, env, ctx) {
@@ -1242,11 +1545,32 @@ export default {
       return new Response(null, { headers: cors(ALLOWED_ORIGINS.has(origin) ? origin : ALLOWED_ORIGIN) });
     }
 
+    // Discord calls this directly (no Origin header); trust only a valid signature.
+    if (request.method === 'POST' && url.pathname === '/discord/interactions') {
+      const bodyText = await request.text();
+      if (!(await verifyDiscordSignature(request, bodyText, env))) return new Response('invalid request signature', { status: 401 });
+      let it; try { it = JSON.parse(bodyText); } catch (e) { return new Response('bad request', { status: 400 }); }
+      if (it.type === 1) return dcJson({ type: 1 });
+      if (!env.QUEUE_ROOM) return dcJson(dcEphemeral('The queue bot needs the QUEUE_ROOM Durable Object binding.'));
+      const stub = env.QUEUE_ROOM.get(env.QUEUE_ROOM.idFromName('4v4'));
+      return stub.fetch(new Request('https://queue.internal/discord/interaction', { method: 'POST', body: bodyText, headers: { 'Content-Type': 'application/json' } }));
+    }
+
     // API calls must come from the site itself. Browsers omit the Origin header on
     // same-origin GET requests, so those are recognised by Sec-Fetch-Site instead.
     const sameOrigin = !origin && request.headers.get('Sec-Fetch-Site') === 'same-origin';
     if (!ALLOWED_ORIGINS.has(origin) && !sameOrigin) {
       return new Response('Forbidden', { status: 403 });
+    }
+
+    // ── POST /discord/register (admin): (re)register the slash commands with Discord ─────
+    if (request.method === 'POST' && url.pathname === '/discord/register') {
+      if (!await validateAdminToken(request, env)) return jsonResponse({ error: 'Unauthorized' }, 401, origin);
+      try {
+        if (!env.DISCORD_APP_ID || !env.DISCORD_BOT_TOKEN) throw new Error('Add the DISCORD_APP_ID and DISCORD_BOT_TOKEN secrets first');
+        const out = await dcApi(env, 'PUT', `/applications/${env.DISCORD_APP_ID}/commands`, DC_COMMANDS);
+        return jsonResponse({ ok: true, commands: (out || []).map(c => c.name) }, 200, origin);
+      } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
     }
 
     // ── POST /app/auth ───────────────────────────────────────────────────

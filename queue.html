@@ -200,6 +200,7 @@
       <div class="admin-row">
         <button class="btn btn-small btn-danger" onclick="clearQueue('queue')">Clear queue</button>
         <button class="btn btn-small btn-danger" onclick="clearQueue('all')">Clear queue + squads</button>
+        <button class="btn btn-small" onclick="registerDiscord()" title="Sends the /queue, /join, /leave and /mytag commands to Discord">Register Discord commands</button>
       </div>
       <div class="msg" id="adminMsg2"></div>
     </div>
@@ -528,6 +529,11 @@ async function doSwap(){
     const r=await api('/queue/swap',{method:'POST',body:JSON.stringify({a:picked[0],b:picked[1]})});
     picked=[];applyState(r);setMsg('adminMsg2','✓ Swapped.','ok');setMsg('approveMsg','');
   }catch(e){setMsg('adminMsg2',e.message,'err');setMsg('approveMsg',e.message,'err');}
+}
+async function registerDiscord(){
+  setMsg('adminMsg2','Registering…');
+  try{const r=await api('/discord/register',{method:'POST'});setMsg('adminMsg2','✓ Discord commands registered: /'+(r.commands||[]).join(', /'),'ok');}
+  catch(e){setMsg('adminMsg2',e.message,'err');}
 }
 async function adminRemove(name){
   try{applyState(await api('/queue/remove',{method:'POST',body:JSON.stringify({name})}));}
