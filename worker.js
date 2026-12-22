@@ -1088,7 +1088,7 @@ function dcQueueMessage(q) {
       title: q.current ? '⏳ In For Next Series' : '🔒 Lock in H3 — 4v4 Check-In',
       description: (lines.join('\n') || '*Nobody is checked in yet — hit **Join**!*').slice(0, 3800),
       color: 0x5ee1ff,
-      footer: { text: `${q.queue.length}/${QUEUE_SIZE} checked in · squads are generated at ${QUEUE_SIZE}` },
+      footer: { text: `${q.queue.length}/${QUEUE_SIZE} checked in · squads are generated at ${QUEUE_SIZE} · build r3` },
     }],
     components: [dcRow([
       dcBtn('Join', 'q:join', 3), dcBtn('Leave', 'q:leave', 4),
