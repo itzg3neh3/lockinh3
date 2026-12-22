@@ -1094,6 +1094,9 @@ function dcQueueMessage(q) {
       dcBtn('Join', 'q:join', 3), dcBtn('Leave', 'q:leave', 4),
       dcBtn('Vote out', 'q:vote', 2, q.queue.length < 3 ? { disabled: true } : {}),
       { type: 2, label: 'Website', style: 5, url: `${SITE_ORIGIN}/queue.html` },
+    ]), dcRow([
+      dcBtn('End series', 'q:end', 4, q.current ? {} : { disabled: true }),
+      dcBtn('Reset queue', 'q:reset', 2),
     ])],
   };
 }
@@ -1115,8 +1118,8 @@ function dcSquadsMessage(q) {
   const status = c.approved ? '✅ **Approved**' : '⚠️ **Not approved yet** — swap players if needed, then hit **Approve**.';
   const mapsSelect = { type: 3, custom_id: 's:maps', placeholder: c.maps ? '🗺️ Reroll maps…' : '🗺️ Generate maps…', options: MG_BO_OPTIONS.map(n => ({ label: `Best of ${n}`, value: String(n) })) };
   const buttons = c.approved
-    ? [dcBtn('Series done · new check-in', 's:finish', 4)]
-    : [dcBtn('Swap players', 's:swap', 2), dcBtn('✅ Approve squads', 's:approve', 3), dcBtn('Series done', 's:finish', 4)];
+    ? [dcBtn('End series · new check-in', 's:finish', 4)]
+    : [dcBtn('Swap players', 's:swap', 2), dcBtn('✅ Approve squads', 's:approve', 3), dcBtn('End series', 's:finish', 4)];
   return {
     allowed_mentions: { parse: [] },
     embeds: [{
@@ -1131,6 +1134,10 @@ function dcSquadsMessage(q) {
   };
 }
 
+// Administrator (0x8) or Manage Server (0x20), from the permissions Discord sends with each interaction.
+function dcIsAdmin(it) {
+  try { const p = BigInt((it.member && it.member.permissions) || '0'); return (p & 0x8n) !== 0n || (p & 0x20n) !== 0n; } catch (e) { return false; }
+}
 async function dcMatchTag(env, display) {
   const k = normalizeName(cleanQueueName(display));
   if (!k) return null;
@@ -1421,7 +1428,15 @@ export class QueueRoom {
       if (name === 'queue') {
         const q = await loadQueue(this.env, this.store);
         const old = await this.state.storage.get('dc');
-        const m = await dcApi(this.env, 'POST', `/channels/${it.channel_id}/messages`, dcQueueMessage(q));
+        let m;
+        try { m = await dcApi(this.env, 'POST', `/channels/${it.channel_id}/messages`, dcQueueMessage(q)); }
+        catch (e) {
+          const why = e.status === 401 ? 'The bot token is missing or wrong — re-check the DISCORD_BOT_TOKEN secret.'
+            : e.status === 403 ? "The bot can't post in this channel. In the channel's settings → Permissions, add the Queue bot and allow View Channel, Send Messages, Embed Links and Read Message History."
+            : e.status === 404 ? "The bot can't see this channel — make sure the Queue bot is in the server (redo the invite link) and can view this channel."
+            : e.message;
+          return dcJson(dcEphemeral('⚠️ Could not post the queue: ' + why));
+        }
         await this.state.storage.put('dc', { channelId: it.channel_id, queueMsgId: m.id, squadsMsgId: null, squadsFor: null });
         if (old && old.queueMsgId) { try { await dcApi(this.env, 'DELETE', `/channels/${old.channelId}/messages/${old.queueMsgId}`); } catch (e) { /* ignore */ } }
         if (q.current) this._scheduleSync();
@@ -1483,6 +1498,21 @@ export class QueueRoom {
         const msg = r.ok ? (r.json.removed ? `🗳️ ${discordEscape(r.json.removed)} was voted out.` : '🗳️ Vote recorded (or taken back).') : '⚠️ ' + ((r.json && r.json.error) || 'Vote failed.');
         return dcJson({ type: 7, data: { content: msg, components: [] } });
       }
+      if (id === 'q:end') {
+        const q = await loadQueue(this.env, this.store);
+        if (!q.current) return dcJson(dcEphemeral('There is no series in progress.'));
+        const r = await this._route('/queue/finish', {});
+        return dcJson(r.ok ? { type: 6 } : fail(r));
+      }
+      if (id === 'q:reset') {
+        if (!(await this._isStaff(it))) return dcJson(dcEphemeral('Only admins, moderators and enforcers can reset the queue. Use **End series** to finish a series.'));
+        return dcJson(dcEphemeral('Reset clears **everyone** from the queue and removes the current squads and maps. Are you sure?', [dcRow([dcBtn('Yes, reset everything', 'q:reset:ok', 4)])]));
+      }
+      if (id === 'q:reset:ok') {
+        if (!(await this._isStaff(it))) return dcJson(dcEphemeral('Only admins, moderators and enforcers can reset the queue.'));
+        const r = await this._route('/queue/clear', { scope: 'all' }, true);
+        return dcJson({ type: 7, data: { content: r.ok ? '✅ Queue reset — a fresh check-in is open.' : '⚠️ ' + ((r.json && r.json.error) || 'Reset failed.'), components: [] } });
+      }
       if (id === 's:approve' || id === 's:finish' || id === 's:maps') {
         const q = await loadQueue(this.env, this.store);
         let r;
@@ -1511,6 +1541,22 @@ export class QueueRoom {
       }
     }
     return dcJson({ type: 6 });
+  }
+  // Staff = Discord Administrator / Manage Server, or a role named Moderator, Enforcer or Admin.
+  async _isStaff(it) {
+    if (dcIsAdmin(it)) return true;
+    const mine = (it.member && it.member.roles) || [];
+    if (!mine.length || !it.guild_id) return false;
+    const cacheKey = 'roles:' + it.guild_id;
+    let cache = await this.state.storage.get(cacheKey);
+    if (!cache || Date.now() - cache.at > 10 * 60 * 1000) {
+      try {
+        const roles = await dcApi(this.env, 'GET', `/guilds/${it.guild_id}/roles`);
+        cache = { at: Date.now(), staff: roles.filter(r => /moderator|enforcer|admin/i.test(r.name || '')).map(r => r.id) };
+        await this.state.storage.put(cacheKey, cache);
+      } catch (e) { console.log('Could not read roles:', e && e.message); return false; }
+    }
+    return mine.some(id => cache.staff.includes(id));
   }
   _modal() {
     return dcJson({ type: 9, data: { custom_id: 'q:tagModal', title: 'Your gamertag', components: [dcRow([{ type: 4, custom_id: 'tag', label: 'Gamertag (as it shows in game)', style: 1, min_length: 2, max_length: 24, required: true }])] } });
