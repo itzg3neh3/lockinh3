@@ -982,6 +982,49 @@ function locateQueuePlayer(q, name) {
   return null;
 }
 
+// ── Discord / link previews for shared series reports ─────────────────────────
+// The browser draws a "Series Leaderboard" PNG when a report is shared (and the first time an
+// older report is opened) and uploads it here. Links like lockinh3.com/?r=ID then get og:image
+// tags, so Discord shows the picture under the link while the link itself still opens the report.
+const OG_ID_RE = /^[a-z2-9]{4,10}$/;
+const OG_TTL = 60 * 60 * 24 * 365 * 2;
+const OG_MAX_BYTES = 6 * 1024 * 1024;
+
+function escapeAttr(s) { return String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;'); }
+
+async function serveReportPage(request, env, id) {
+  const file = SITE_FILES['/index.html'];
+  let marker = null;
+  try { const raw = await env.REPORTS.get('ogm:' + id); if (raw) marker = JSON.parse(raw); } catch (e) { marker = null; }
+  if (!marker) return serveSiteFile(request, '/index.html');
+  const img = `${SITE_ORIGIN}/og/${id}.png?v=${marker.v}`;
+  const title = 'Lock in H3 — Series Report';
+  const desc = 'Full series breakdown: kills, assists, deaths, spread, K/D and KDA for every player. Tap to open the full report.';
+  const tags = [
+    ['property', 'og:type', 'website'], ['property', 'og:site_name', 'Lock in H3'],
+    ['property', 'og:title', title], ['property', 'og:description', desc],
+    ['property', 'og:url', `${SITE_ORIGIN}/?r=${id}`],
+    ['property', 'og:image', img], ['property', 'og:image:type', 'image/png'],
+    ['property', 'og:image:width', String(marker.w || 1600)], ['property', 'og:image:height', String(marker.h || 900)],
+    ['name', 'twitter:card', 'summary_large_image'], ['name', 'twitter:title', title], ['name', 'twitter:image', img],
+  ].map(([k, n, c]) => `<meta ${k}="${n}" content="${escapeAttr(c)}">`).join('\n');
+  const html = file.text.replace('</head>', () => tags + '\n</head>');
+  return new Response(request.method === 'HEAD' ? null : html, {
+    status: 200,
+    headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=0, must-revalidate', 'X-Content-Type-Options': 'nosniff' },
+  });
+}
+
+async function serveReportImage(request, env, id) {
+  const buf = await env.REPORTS.get('og:' + id, { type: 'arrayBuffer' });
+  if (!buf) return new Response('Not found', { status: 404 });
+  return new Response(request.method === 'HEAD' ? null : buf, {
+    status: 200,
+    headers: { 'Content-Type': 'image/png', 'Cache-Control': 'public, max-age=86400', 'Access-Control-Allow-Origin': '*', 'X-Content-Type-Options': 'nosniff' },
+  });
+}
+
+
 async function handleQueueRoute({ request, url, env, ctx, origin, store, isAdmin }) {
     if (request.method === 'GET' && url.pathname === '/queue') {
       try { return jsonResponse(publicQueue(await loadQueue(env, store)), 200, origin); }
@@ -1185,6 +1228,10 @@ export default {
     // Site pages and media (e.g. /, /leaderboard.html, /season-recap.mp4).
     if (request.method === 'GET' || request.method === 'HEAD') {
       const path = url.pathname === '/' ? '/index.html' : url.pathname;
+      const ogImg = /^\/og\/([a-z2-9]{4,10})\.png$/.exec(url.pathname);
+      if (ogImg) return serveReportImage(request, env, ogImg[1]);
+      const rid = url.searchParams.get('r');
+      if (path === '/index.html' && rid && OG_ID_RE.test(rid)) return serveReportPage(request, env, rid);
       if (SITE_FILES[path]) return serveSiteFile(request, path);
       if (path === '/index.html/' || path === '/lockinh3/' || path === '/lockinh3') {
         return Response.redirect(`${SITE_ORIGIN}/${url.search}`, 301);
@@ -1282,6 +1329,34 @@ export default {
       } catch (err) {
         return jsonResponse({ error: err.message }, 500, origin);
       }
+    }
+
+    // ── Report preview image (Discord link previews) ─────────────────────
+    // GET  /report-image?id=ID  -> {exists}
+    // POST /report-image?id=ID  -> store the PNG the browser drew (only once per report, never overwritten)
+    if (url.pathname === '/report-image') {
+      const id = url.searchParams.get('id') || '';
+      if (!OG_ID_RE.test(id)) return jsonResponse({ error: 'Invalid ID' }, 400, origin);
+      try {
+        if (request.method === 'GET') {
+          return jsonResponse({ exists: !!(await env.REPORTS.get('ogm:' + id)) }, 200, origin);
+        }
+        if (request.method === 'POST') {
+          if (await env.REPORTS.get('ogm:' + id)) return jsonResponse({ ok: true, exists: true }, 200, origin);
+          if (!(await env.REPORTS.get(id))) return jsonResponse({ error: 'Report not found' }, 404, origin);
+          const buf = await request.arrayBuffer();
+          if (buf.byteLength < 1000 || buf.byteLength > OG_MAX_BYTES) throw new Error('Image size not accepted');
+          const b = new Uint8Array(buf);
+          const sig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+          if (!sig.every((v, k) => b[k] === v)) throw new Error('Not a PNG');
+          const dv = new DataView(buf);
+          const width = dv.getUint32(16), height = dv.getUint32(20);
+          if (width < 300 || width > 3000 || height < 200 || height > 3000) throw new Error('Image dimensions not accepted');
+          await env.REPORTS.put('og:' + id, buf, { expirationTtl: OG_TTL });
+          await env.REPORTS.put('ogm:' + id, JSON.stringify({ v: Date.now(), w: width, h: height }), { expirationTtl: OG_TTL });
+          return jsonResponse({ ok: true }, 200, origin);
+        }
+      } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
     }
 
     // ── POST /leaderboard/save ───────────────────────────────────────────
