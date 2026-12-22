@@ -1088,7 +1088,7 @@ function dcQueueMessage(q) {
       title: q.current ? '⏳ In For Next Series' : '🔒 Lock in H3 — 4v4 Check-In',
       description: (lines.join('\n') || '*Nobody is checked in yet — hit **Join**!*').slice(0, 3800),
       color: 0x5ee1ff,
-      footer: { text: `${q.queue.length}/${QUEUE_SIZE} checked in · squads are generated at ${QUEUE_SIZE} · build r3` },
+      footer: { text: `${q.queue.length}/${QUEUE_SIZE} checked in · squads are generated at ${QUEUE_SIZE} · build r4` },
     }],
     components: [dcRow([
       dcBtn('Join', 'q:join', 3), dcBtn('Leave', 'q:leave', 4),
@@ -1373,6 +1373,17 @@ export class QueueRoom {
       const payload = dcSquadsMessage(q);
       if (dc.squadsFor !== q.current.id || !dc.squadsMsgId) {
         const m = await post(payload); dc.squadsMsgId = m.id; dc.squadsFor = q.current.id; dirty = true;
+        // Tell the 8 players the series is ready: ping everyone we know a Discord account for, list the rest by name.
+        try {
+          const users = await this._users();
+          const byTag = {};
+          Object.keys(users).forEach(id => { byTag[normalizeName(users[id])] = id; });
+          const ids = [], names = [];
+          [...q.current.squad1, ...q.current.squad2].forEach(n => { const id = byTag[normalizeName(n)]; if (id) ids.push(id); else names.push(n); });
+          const unique = [...new Set(ids)];
+          const content = `🔔 **${QUEUE_SIZE}/${QUEUE_SIZE} — the series is ready!** ${unique.map(id => `<@${id}>`).join(' ')}${names.length ? `\n${names.map(discordEscape).join(', ')} (checked in on the website — keep an eye on the channel)` : ''}\nSquads are above — swap if needed, then hit **Approve**.`;
+          await dcApi(env, 'POST', `/channels/${dc.channelId}/messages`, { content: content.slice(0, 1900), allowed_mentions: { users: unique }, message_reference: { message_id: m.id, fail_if_not_exists: false } });
+        } catch (e) { console.log('Ready ping failed:', e && e.message); }
       } else {
         try { await edit(dc.squadsMsgId, payload); }
         catch (e) { if (e.status === 404) { const m = await post(payload); dc.squadsMsgId = m.id; dirty = true; } else throw e; }
