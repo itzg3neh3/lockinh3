@@ -954,12 +954,25 @@ async function buildSeriesImage(rawGames,mode){
   players.forEach(p=>{p.spread=p.kills-p.deaths;p.kd=p.deaths>0?p.kills/p.deaths:p.kills;p.kda=p.deaths>0?(p.kills+p.assists)/p.deaths:(p.kills+p.assists);});
   const sq1=players.filter(p=>p.squad===1).sort((a,b)=>b.kda-a.kda),sq2=players.filter(p=>p.squad!==1).sort((a,b)=>b.kda-a.kda);
   const COL={1:'#a78bfa',2:'#fb923c'};
+  const hasBall=mode==='4v4'&&games.some(g=>isOddball(g.gameType)),hasFlag=mode==='4v4'&&games.some(g=>isCTF(g.gameType)),hasHill=mode==='4v4'&&games.some(g=>isKOTH(g.gameType));
+  const sgn=v=>(v>0?'+':'')+v;
+  const objStr=p=>{const pts=[];if(p.flagCaps>0)pts.push(p.flagCaps+' Flag Caps');if(p.hillSecs>0)pts.push(fmtTime(p.hillSecs)+' Hill Time');if(p.ballSecs>0)pts.push(fmtTime(p.ballSecs)+' Ball Time');return pts.join(' · ')||'Objective contributor';};
+  const ex=calcSeriesExtremes(players,games);
+  const topFrag=[...players].sort((a,b)=>b.kills-a.kills)[0],assistK=[...players].sort((a,b)=>b.assists-a.assists||b.kills-a.kills)[0];
+  const leaders=[];
+  if(mode==='4v4'&&ex.best)leaders.push({label:'SERIES MVP',icon:'🏆',p:ex.best,gold:true,stat:`${ex.best.kills} K · ${ex.best.deaths} D · ${ex.best.assists} A · ${kd(ex.best.kills,ex.best.deaths)} K/D · ${kd(ex.best.kills+ex.best.assists,ex.best.deaths)} KDA · ${sgn(ex.best.kills-ex.best.deaths)} +/-`});
+  leaders.push({label:mode==='4v4'?'TOP FRAGGER':'TOP FRAGGER',p:topFrag,col:'#fbbf24',stat:`${topFrag.kills} Kills · ${topFrag.deaths} Deaths · ${kd(topFrag.kills,topFrag.deaths)} K/D · ${sgn(topFrag.kills-topFrag.deaths)} +/-`});
+  leaders.push({label:'ASSIST KING',p:assistK,col:'#5ee1ff',stat:`${assistK.assists} Assists · ${assistK.kills} Kills · ${assistK.deaths} Deaths · ${kd(assistK.kills,assistK.deaths)} K/D`});
+  if(mode==='4v4'){const om=calcObjMVP(players,games);if(om)leaders.push({label:'OBJ MVP',p:om,col:'#4ade80',stat:objStr(om)});}
+  const fewD=[...players].sort((a,b)=>a.deaths-b.deaths||b.kills-a.kills)[0],bestSp=[...players].sort((a,b)=>b.spread-a.spread||b.kills-a.kills)[0],hiKD=[...players].sort((a,b)=>b.kd-a.kd||b.kills-a.kills)[0],hiKDA=[...players].sort((a,b)=>b.kda-a.kda||b.kills-a.kills)[0];
+  const minor=[['FEWEST DEATHS',fewD,'('+fewD.deaths+')'],['BEST SPREAD',bestSp,'('+sgn(bestSp.spread)+')'],['HIGHEST K/D',hiKD,'('+hiKD.kd.toFixed(2)+')'],['HIGHEST KDA',hiKDA,'('+hiKDA.kda.toFixed(2)+')']];
+  if(ex.worst)leaders.push({label:'TOP SHITTER',p:ex.worst,col:'#ff6b6b',stat:`${ex.worst.kills} Kills · ${ex.worst.deaths} Deaths · ${kd(ex.worst.kills,ex.worst.deaths)} K/D · ${ex.worst.assists} Assists · ${sgn(ex.worst.kills-ex.worst.deaths)} +/-`});
   try{await Promise.all([document.fonts.load('800 40px "Barlow Condensed"'),document.fonts.load('700 20px "Barlow Condensed"'),document.fonts.load('600 20px "Barlow"')]);}catch(e){}
   const HF='"Barlow Condensed","Arial Narrow",Arial,sans-serif',BF='"Barlow",Arial,sans-serif';
   const W=1600,ROW=46,PAD=40;
   const panelH=n=>36+34+n*ROW+14;
-  const spreadH=54+players.length*32+20,leadersRows=(mode==='4v4'?2:0)+6;
-  const bottomH=Math.max(spreadH,54+leadersRows*34+44);
+  const spreadH=54+players.length*32+20;
+  const bottomH=Math.max(spreadH,54+leaders.length*62+minor.length*34+44);
   const H=205+panelH(sq1.length)+18+panelH(sq2.length)+22+bottomH+60;
   const cv=document.createElement('canvas');cv.width=W;cv.height=H;const c=cv.getContext('2d');
   const LOGO_URLS=['https://itzg3neh3.github.io/lockinh3/stat_tracker_logo.png','/stat_tracker_logo.png'];
@@ -983,7 +996,7 @@ async function buildSeriesImage(rawGames,mode){
   const winner=s1Wins>s2Wins?1:s2Wins>s1Wins?2:0;
   const accent=winner?SQ[winner].main:CY;
   // Header: logo top-left, series title centred, mode tag top-right
-  if(logo){const lh=118,lw=Math.min(280,logo.width/logo.height*lh),lhh=lw/(logo.width/logo.height);c.save();c.shadowColor='rgba(0,0,0,0.6)';c.shadowBlur=14;c.drawImage(logo,PAD,18,lw,lhh);c.restore();}
+  if(logo){const ar=logo.width/logo.height;let lw=Math.min(410,ar*170),lhh=lw/ar;c.save();c.shadowColor='rgba(0,0,0,0.6)';c.shadowBlur=14;c.drawImage(logo,PAD-6,16,lw,lhh);c.restore();}
   else txt('LOCK IN H3',PAD,64,'800 52px '+HF,'#e8eaf0','left',null,{skew:true,ls:'2px',glow:CY});
   txt('HALO 3 MCC  ·  CUSTOM GAMES',W-PAD,34,'700 22px '+HF,CY,'right',null,{ls:'3px'});
   txt(mode.toUpperCase()+'  ·  '+games.length+' GAME'+(games.length!==1?'S':''),W-PAD,62,'700 22px '+HF,'#8b9bbd','right',null,{ls:'3px'});
@@ -998,7 +1011,10 @@ async function buildSeriesImage(rawGames,mode){
   poly([[bx+ct,by],[bx+bw-ct,by],[bx+bw,by+bh/2],[bx+bw-ct,by+bh],[bx+ct,by+bh],[bx,by+bh/2]]);c.lineWidth=2.5;c.strokeStyle=accent;c.stroke();
   txt(winner===0?'SERIES TIED  '+s1Wins+' – '+s2Wins:'SQUAD '+winner+' WINS  '+Math.max(s1Wins,s2Wins)+' – '+Math.min(s1Wins,s2Wins),W/2,by+bh/2+2,'800 36px '+HF,'#ffffff','center',null,{skew:true,ls:'3px',glow:'rgba(0,0,0,0.7)',blur:6});
   // Squad tables
-  const cols=[{k:'kills',l:'KILLS',x:820},{k:'assists',l:'ASSISTS',x:960},{k:'deaths',l:'DEATHS',x:1100},{k:'spread',l:'SPREAD',x:1250},{k:'kd',l:'K/D',x:1390},{k:'kda',l:'KDA',x:1510}];
+  const cols=[{k:'kills',l:'KILLS'},{k:'assists',l:'ASSISTS'},{k:'deaths',l:'DEATHS'},{k:'spread',l:'SPREAD'},{k:'kd',l:'K/D'},{k:'kda',l:'KDA'}];
+  if(hasFlag)cols.push({k:'flagCaps',l:'CAPS'});if(hasHill)cols.push({k:'hillSecs',l:'HILL'});if(hasBall)cols.push({k:'ballSecs',l:'BALL'});
+  {const x0=cols.length>6?620:820,x1=cols.length>6?1480:1515;cols.forEach((cc,i)=>{cc.x=Math.round(x0+(x1-x0)*i/(cols.length-1));});}
+  const nameMax=(cols[0].x-70)-(PAD+84);
   let y=205;
   const hexBadge=(cx,cy,r,color,label)=>{poly([0,1,2,3,4,5].map(k=>{const a=Math.PI/3*k+Math.PI/6;return[cx+r*Math.cos(a),cy+r*Math.sin(a)];}));const bg2=c.createLinearGradient(0,cy-r,0,cy+r);bg2.addColorStop(0,color);bg2.addColorStop(1,'#0b1020');c.fillStyle=bg2;c.fill();c.lineWidth=2;c.strokeStyle='rgba(255,255,255,0.7)';c.stroke();txt(label,cx,cy+1,'800 20px '+HF,'#fff','center');};
   const drawSquad=(sq,list,isWin)=>{
@@ -1017,9 +1033,9 @@ async function buildSeriesImage(rawGames,mode){
       const ry=y+36+34+i*ROW,cy=ry+ROW/2;
       if(i%2===0){c.save();poly([[PAD+14,ry+3],[W-PAD-14,ry+3],[W-PAD-22,ry+ROW-3],[PAD+22,ry+ROW-3]]);const rg=c.createLinearGradient(PAD,0,W,0);rg.addColorStop(0,'rgba(255,255,255,0.10)');rg.addColorStop(1,'rgba(255,255,255,0.03)');c.fillStyle=rg;c.fill();c.restore();}
       hexBadge(PAD+46,cy,18,S.main,String(i+1));
-      txt(p.name,PAD+84,cy,'700 29px '+HF,'#f3f6ff','left',520);
+      txt(p.name,PAD+84,cy,'700 29px '+HF,'#f3f6ff','left',nameMax);
       const sp=p.spread>0?'+'+p.spread:String(p.spread);
-      const vals={kills:p.kills,assists:p.assists,deaths:p.deaths,spread:sp,kd:p.kd.toFixed(2),kda:p.kda.toFixed(2)};
+      const vals={kills:p.kills,assists:p.assists,deaths:p.deaths,spread:sp,kd:p.kd.toFixed(2),kda:p.kda.toFixed(2),flagCaps:p.flagCaps,hillSecs:p.hillSecs>0?fmtTime(p.hillSecs):'—',ballSecs:p.ballSecs>0?fmtTime(p.ballSecs):'—'};
       cols.forEach(cc=>{let colr='#f3f6ff',glw=null;if(cc.k==='spread'){colr=p.spread>0?'#6dffa0':p.spread<0?'#ff6b6b':'#f3f6ff';}if(cc.k==='kd'){colr=p.kd>=1.1?'#6dffa0':p.kd<0.9?'#ff6b6b':'#f3f6ff';}txt(vals[cc.k],cc.x,cy,'700 29px '+HF,colr,'center');});
     });
     y+=hgt+18;
@@ -1036,30 +1052,36 @@ async function buildSeriesImage(rawGames,mode){
   };
   bottomPanel(lx,'KILL / DEATH SPREAD');
   const bySpread=[...players].sort((a,b)=>b.spread-a.spread);const maxAbs=Math.max(10,...players.map(p=>Math.abs(p.spread)));
-  const axisX=lx+210+(halfW-210-110)/2,barMax=(halfW-210-110)/2-8,top0=y+54;
+  const rowH=Math.min(56,Math.floor((bottomH-70)/players.length)),axisX=lx+210+(halfW-210-110)/2,barMax=(halfW-210-110)/2-8,top0=y+54;
   bySpread.forEach((p,i)=>{
-    const cy=top0+i*32+14;txt(p.name,lx+26,cy,'700 21px '+HF,'#e8f0ff','left',170);
+    const cy=top0+i*rowH+rowH/2;txt(p.name,lx+26,cy,'700 22px '+HF,'#e8f0ff','left',170);
     const len=Math.max(4,Math.abs(p.spread)/maxAbs*barMax),S=SQ[p.squad===1?1:2];
     const bx0=p.spread>=0?axisX:axisX-len;
     c.save();c.shadowColor=S.glow;c.shadowBlur=10;g=c.createLinearGradient(0,cy-10,0,cy+10);g.addColorStop(0,S.main);g.addColorStop(1,S.mid);c.fillStyle=g;c.fillRect(bx0,cy-10,len,20);c.restore();
     c.fillStyle='rgba(255,255,255,0.35)';c.fillRect(bx0,cy-10,len,3);
     txt(p.spread>0?'+'+p.spread:String(p.spread),lx+halfW-24,cy,'800 22px '+HF,p.spread>0?'#6dffa0':p.spread<0?'#ff6b6b':'#f3f6ff','right');
   });
-  c.strokeStyle='rgba(255,255,255,0.6)';c.lineWidth=2;c.beginPath();c.moveTo(axisX,top0-4);c.lineTo(axisX,top0+players.length*32);c.stroke();
+  c.strokeStyle='rgba(255,255,255,0.6)';c.lineWidth=2;c.beginPath();c.moveTo(axisX,top0-4);c.lineTo(axisX,top0+players.length*rowH);c.stroke();
   bottomPanel(rx,'SERIES LEADERS');
-  const top=(arr,f,dir)=>[...arr].sort((a,b)=>dir*(f(b)-f(a))||b.kills-a.kills)[0];
-  const rows=[];
-  if(mode==='4v4'){const ex=calcSeriesExtremes(players,games);if(ex.best)rows.push(['SERIES MVP',ex.best.name,'',true]);const om=calcObjMVP(players,games);if(om)rows.push(['OBJ MVP',om.name,'',true]);}
-  const mk=top(players,p=>p.kills,1),ma=top(players,p=>p.assists,1),fd=top(players,p=>p.deaths,-1),bs=top(players,p=>p.spread,1),hk=top(players,p=>p.kd,1),hd=top(players,p=>p.kda,1);
-  rows.push(['MOST KILLS',mk.name,'('+mk.kills+')'],['MOST ASSISTS',ma.name,'('+ma.assists+')'],['FEWEST DEATHS',fd.name,'('+fd.deaths+')'],['BEST SPREAD',bs.name,'('+(bs.spread>0?'+':'')+bs.spread+')'],['HIGHEST K/D',hk.name,'('+hk.kd.toFixed(2)+')'],['HIGHEST KDA',hd.name,'('+hd.kda.toFixed(2)+')']);
-  rows.forEach((r,i)=>{
-    const cy=y+54+i*34+16;
-    if(r[3]){c.save();bevel(rx+14,cy-16,halfW-28,32,8);g=c.createLinearGradient(rx,0,rx+halfW,0);g.addColorStop(0,'rgba(251,191,36,0.30)');g.addColorStop(1,'rgba(251,191,36,0.06)');c.fillStyle=g;c.fill();c.lineWidth=1.5;c.strokeStyle='rgba(251,191,36,0.7)';c.stroke();c.restore();}
-    else if(i%2===0){c.save();bevel(rx+14,cy-16,halfW-28,32,8);c.fillStyle='rgba(255,255,255,0.06)';c.fill();c.restore();}
-    txt(r[0]+':',rx+30,cy,'800 22px '+HF,r[3]?'#fbbf24':CY,'left',null,{ls:'1px'});
-    txt(r[1]+(r[2]?' '+r[2]:''),rx+260,cy,'700 25px '+HF,r[3]?'#fde68a':'#f3f6ff','left',halfW-290);
+  leaders.forEach((r,i)=>{
+    const ry=y+50+i*62,cy=ry+30;
+    c.save();bevel(rx+14,ry+2,halfW-28,56,10);
+    if(r.gold){g=c.createLinearGradient(rx,0,rx+halfW,0);g.addColorStop(0,'rgba(251,191,36,0.32)');g.addColorStop(1,'rgba(251,191,36,0.06)');c.fillStyle=g;c.fill();c.lineWidth=1.8;c.strokeStyle='rgba(251,191,36,0.8)';c.stroke();}
+    else{c.fillStyle='rgba(255,255,255,0.06)';c.fill();c.lineWidth=1;c.strokeStyle='rgba(94,225,255,0.25)';c.stroke();}
+    c.restore();
+    const lc=r.gold?'#fbbf24':r.col;
+    c.fillStyle=lc;c.fillRect(rx+14,ry+8,5,44);
+    txt(r.label,rx+34,ry+19,'800 20px '+HF,lc,'left',null,{ls:'2px'});
+    txt(r.p.name,rx+250,ry+19,'800 27px '+HF,r.gold?'#fde68a':'#f3f6ff','left',halfW-290);
+    txt(r.stat,rx+34,ry+43,'600 18px '+BF,'#aab6d3','left',halfW-70);
   });
-  txt('KDA = (Kills + Assists) ÷ Deaths',rx+halfW/2,y+bottomH-20,'600 17px '+BF,'#8b9bbd','center');
+  minor.forEach((r,i)=>{
+    const cy=y+54+leaders.length*62+i*34+16;
+    if(i%2===0){c.save();bevel(rx+14,cy-16,halfW-28,32,8);c.fillStyle='rgba(255,255,255,0.06)';c.fill();c.restore();}
+    txt(r[0]+':',rx+34,cy,'800 21px '+HF,CY,'left',null,{ls:'1px'});
+    txt(r[1].name+' '+r[2],rx+250,cy,'700 24px '+HF,'#f3f6ff','left',halfW-290);
+  });
+  txt('KDA = (Kills + Assists) ÷ Deaths',rx+halfW-24,y+bottomH-14,'600 15px '+BF,'#8b9bbd','right');
   txt('LOCKINH3.COM',W/2,H-26,'700 20px '+HF,CY,'center',null,{ls:'6px'});
   // corner brackets
   c.strokeStyle='rgba(94,225,255,0.6)';c.lineWidth=3;[[14,14,1,1],[W-14,14,-1,1],[14,H-14,1,-1],[W-14,H-14,-1,-1]].forEach(([cx0,cy0,dx,dy])=>{c.beginPath();c.moveTo(cx0,cy0+dy*40);c.lineTo(cx0,cy0);c.lineTo(cx0+dx*40,cy0);c.stroke();});
