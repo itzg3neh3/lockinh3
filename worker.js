@@ -644,6 +644,28 @@ function pruneQueueVotes(q) {
 // Strict majority of the OTHER players in the queue, and never fewer than 2 votes.
 function votesNeeded(q) { return Math.max(2, Math.floor((q.queue.length - 1) / 2) + 1); }
 
+// Votes on the 8 players of the series being set up (before it's approved): a strict majority of the
+// OTHER players in the series removes someone, and the player who has waited longest in the queue steps in.
+function squadNames(q) { return q.current ? [...q.current.squad1, ...q.current.squad2] : []; }
+function squadVotesNeeded(q) { return Math.floor((Math.max(2, squadNames(q).length) - 1) / 2) + 1; }
+function pruneSquadVotes(q) {
+  if (!q.current || q.current.approved) { q.squadVotes = {}; return; }
+  const inS = new Set(squadNames(q).map(normalizeName));
+  const out = {};
+  Object.keys(q.squadVotes || {}).forEach(t => {
+    if (!inS.has(t)) return;
+    const v = (q.squadVotes[t] || []).filter(x => inS.has(x) && x !== t);
+    if (v.length) out[t] = v;
+  });
+  q.squadVotes = out;
+}
+// When nobody is playing and 8+ are waiting, the next series starts on its own.
+async function maybeStartNextSeries(env, q) {
+  if (q.current || q.queue.length < QUEUE_SIZE) return false;
+  await generateQueueSquads(env, q);
+  return true;
+}
+
 function kvQueueStore(env) {
   return {
     get: () => env.REPORTS.get(QUEUE_KEY),
@@ -658,8 +680,8 @@ async function loadQueue(env, store) {
   if (!q || !Array.isArray(q.queue)) q = { queue: [], current: null, version: 0 };
   const cutoff = Date.now() - QUEUE_MAX_AGE_MS;
   q.queue = q.queue.filter(p => p && p.name && p.joinedAt > cutoff);
-  pruneQueueVotes(q);
   if (q.current && q.current.createdAt < cutoff) q.current = null; // a finished series' squads and maps don't linger
+  pruneQueueVotes(q); pruneSquadVotes(q);
   return q;
 }
 
@@ -674,7 +696,7 @@ function publicQueue(q) {
   return {
     queue: q.queue.map(p => ({ name: p.name, joinedAt: p.joinedAt, voters: ((q.votes || {})[normalizeName(p.name)] || []).map(k => (q.queue.find(x => normalizeName(x.name) === k) || {}).name).filter(Boolean) })),
     votesNeeded: votesNeeded(q),
-    current: q.current ? { id: q.current.id, createdAt: q.current.createdAt, squad1: q.current.squad1, squad2: q.current.squad2, meta: q.current.meta || {}, gapPct: q.current.gapPct, leader: q.current.leader, balanceLabel: q.current.balanceLabel, maps: q.current.maps || null, approved: !!q.current.approved, approvedAt: q.current.approvedAt || 0 } : null,
+    current: q.current ? { id: q.current.id, createdAt: q.current.createdAt, squad1: q.current.squad1, squad2: q.current.squad2, meta: q.current.meta || {}, gapPct: q.current.gapPct, leader: q.current.leader, balanceLabel: q.current.balanceLabel, maps: q.current.maps || null, approved: !!q.current.approved, approvedAt: q.current.approvedAt || 0, votes: Object.fromEntries(Object.keys(q.squadVotes || {}).map(t => [(squadNames(q).find(n => normalizeName(n) === t) || t), q.squadVotes[t].map(k => squadNames(q).find(n => normalizeName(n) === k) || k)])), votesNeeded: squadVotesNeeded(q) } : null,
     version: q.version || 0,
     updatedAt: q.updatedAt || 0,
     size: QUEUE_SIZE,
@@ -1088,11 +1110,11 @@ function dcQueueMessage(q) {
       title: q.current ? '⏳ In For Next Series' : '🔒 Lock in H3 — 4v4 Check-In',
       description: (lines.join('\n') || '*Nobody is checked in yet — hit **Join**!*').slice(0, 3800),
       color: 0x5ee1ff,
-      footer: { text: `${q.queue.length}/${QUEUE_SIZE} checked in · squads are generated at ${QUEUE_SIZE} · build r4` },
+      footer: { text: `${q.queue.length}/${QUEUE_SIZE} checked in · squads are generated at ${QUEUE_SIZE} · build r6` },
     }],
     components: [dcRow([
       dcBtn('Join', 'q:join', 3), dcBtn('Leave', 'q:leave', 4),
-      dcBtn('Vote out', 'q:vote', 2, q.queue.length < 3 ? { disabled: true } : {}),
+      dcBtn('Vote out', 'q:vote', 2, (q.queue.length >= 3 || (q.current && !q.current.approved && q.queue.length >= 1)) ? {} : { disabled: true }),
       { type: 2, label: 'Website', style: 5, url: `${SITE_ORIGIN}/queue.html` },
     ]), dcRow([
       dcBtn('End series', 'q:end', 4, q.current ? {} : { disabled: true }),
@@ -1105,7 +1127,8 @@ function dcSquadsMessage(q) {
   const c = q.current;
   const line = n => {
     const m = (c.meta || {})[n] || {};
-    return `${m.captain ? '👑 ' : ''}**${discordEscape(n)}**${m.neutral ? ' · New' : m.role ? ' · ' + m.role : ''}`;
+    const vk = ((q.squadVotes || {})[normalizeName(n)] || []).length;
+    return `${m.captain ? '👑 ' : ''}**${discordEscape(n)}**${m.neutral ? ' · New' : m.role ? ' · ' + m.role : ''}${vk ? ` · 🗳️ ${vk}/${squadVotesNeeded(q)}` : ''}`;
   };
   const fields = [
     { name: '🔴 Squad 1 (Red)', value: c.squad1.map(line).join('\n').slice(0, 1000) || '—', inline: true },
@@ -1119,7 +1142,7 @@ function dcSquadsMessage(q) {
   const mapsSelect = { type: 3, custom_id: 's:maps', placeholder: c.maps ? '🗺️ Reroll maps…' : '🗺️ Generate maps…', options: MG_BO_OPTIONS.map(n => ({ label: `Best of ${n}`, value: String(n) })) };
   const buttons = c.approved
     ? [dcBtn('End series · new check-in', 's:finish', 4)]
-    : [dcBtn('Swap players', 's:swap', 2), dcBtn('✅ Approve squads', 's:approve', 3), dcBtn('End series', 's:finish', 4)];
+    : [dcBtn('Swap players', 's:swap', 2), dcBtn('Vote out', 's:vote', 2, q.queue.length ? {} : { disabled: true }), dcBtn('✅ Approve squads', 's:approve', 3), dcBtn('End series', 's:finish', 4)];
   return {
     allowed_mentions: { parse: [] },
     embeds: [{
@@ -1172,36 +1195,59 @@ async function handleQueueRoute({ request, url, env, ctx, origin, store, isAdmin
         if (q.queue.length >= QUEUE_MAX_LEN) throw new Error('The queue is full right now');
         q.queue.push({ name, joinedAt: Date.now() });
         let generated = false;
-        if (q.queue.length >= QUEUE_SIZE) { await generateQueueSquads(env, q); generated = true; }
+        if (!q.current && q.queue.length >= QUEUE_SIZE) { await generateQueueSquads(env, q); generated = true; }
         await saveQueue(env, q, store);
         return jsonResponse({ ok: true, generated, ...publicQueue(q) }, 200, origin);
       } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
     }
 
-    // Vote to remove a player from the check-in list. Voting again retracts the vote.
+    // Vote to remove a player. Two cases (voting again retracts the vote):
+    //  - someone waiting in the check-in list: voted on by the others waiting;
+    //  - a player in the series that is being set up (before approval): voted on by the 8 players in it,
+    //    and the player who has waited longest in the queue takes their place.
     if (request.method === 'POST' && url.pathname === '/queue/vote') {
       try {
         const { voter, target } = await request.json();
         const kv = normalizeName(cleanQueueName(voter)), kt = normalizeName(cleanQueueName(target));
         const q = await loadQueue(env, store);
-        const inQ = k => q.queue.some(p => normalizeName(p.name) === k);
-        if (!kv || !inQ(kv)) throw new Error('Only players who are checked in can vote');
-        if (!inQ(kt)) throw new Error('That player is no longer in the queue');
-        if (kv === kt) throw new Error("You can't vote on yourself — use Leave");
-        if (q.queue.length < 3) throw new Error('Voting needs at least 3 people in the queue');
-        q.votes = q.votes || {};
-        const list = q.votes[kt] || [];
-        const had = list.includes(kv);
-        q.votes[kt] = had ? list.filter(x => x !== kv) : list.concat(kv);
-        let removed = null;
-        if (q.votes[kt].length >= votesNeeded(q)) {
-          removed = (q.queue.find(p => normalizeName(p.name) === kt) || {}).name;
-          q.queue = q.queue.filter(p => normalizeName(p.name) !== kt);
-          delete q.votes[kt];
+        const vloc = kv ? locateQueuePlayer(q, kv) : null, tloc = kt ? locateQueuePlayer(q, kt) : null;
+        if (!vloc) throw new Error('Only players who are checked in can vote');
+        if (!tloc) throw new Error('That player is no longer in the queue');
+        if (kv === kt) throw new Error("You can't vote on yourself");
+        const inSquad = loc => loc.where === 's1' || loc.where === 's2';
+        let removed = null, replacedBy = null;
+        if (inSquad(tloc)) {
+          if (q.current.approved) throw new Error('The squads are already approved — ask an admin to change them');
+          if (!inSquad(vloc)) throw new Error('Only the players in this series can vote on its squads');
+          if (!q.queue.length) throw new Error('Nobody is waiting in the queue to take their place');
+          q.squadVotes = q.squadVotes || {};
+          const list = q.squadVotes[kt] || [];
+          q.squadVotes[kt] = list.includes(kv) ? list.filter(x => x !== kv) : list.concat(kv);
+          if (q.squadVotes[kt].length >= squadVotesNeeded(q)) {
+            const arr = tloc.where === 's1' ? q.current.squad1 : q.current.squad2;
+            removed = arr[tloc.i];
+            const next = q.queue.shift();
+            replacedBy = next.name;
+            arr[tloc.i] = next.name;
+            delete q.squadVotes[kt];
+            q.current.maps = q.current.maps || null;
+            await rescoreQueueCurrent(env, q);
+          }
+        } else {
+          if (vloc.where !== 'q') throw new Error('Only players waiting in the queue can vote on the queue');
+          if (q.queue.length < 3) throw new Error('Voting needs at least 3 people in the queue');
+          q.votes = q.votes || {};
+          const list = q.votes[kt] || [];
+          q.votes[kt] = list.includes(kv) ? list.filter(x => x !== kv) : list.concat(kv);
+          if (q.votes[kt].length >= votesNeeded(q)) {
+            removed = (q.queue.find(p => normalizeName(p.name) === kt) || {}).name;
+            q.queue = q.queue.filter(p => normalizeName(p.name) !== kt);
+            delete q.votes[kt];
+          }
         }
-        pruneQueueVotes(q);
+        pruneQueueVotes(q); pruneSquadVotes(q);
         await saveQueue(env, q, store);
-        return jsonResponse({ ok: true, removed, ...publicQueue(q) }, 200, origin);
+        return jsonResponse({ ok: true, removed, replacedBy, ...publicQueue(q) }, 200, origin);
       } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
     }
 
@@ -1267,8 +1313,9 @@ async function handleQueueRoute({ request, url, env, ctx, origin, store, isAdmin
       try {
         const q = await loadQueue(env, store);
         q.current = null;
+        const generated = await maybeStartNextSeries(env, q);
         await saveQueue(env, q, store);
-        return jsonResponse({ ok: true, ...publicQueue(q) }, 200, origin);
+        return jsonResponse({ ok: true, generated, ...publicQueue(q) }, 200, origin);
       } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
     }
 
@@ -1349,7 +1396,10 @@ export class QueueRoom {
     const dc = await this.state.storage.get('dc');
     const botActive = !!(this.env.DISCORD_BOT_TOKEN && dc && dc.channelId);
     const res = await handleQueueRoute({ request, url, env: this.env, ctx: this._ctx(botActive), origin, store: this.store, isAdmin });
-    if (res && request.method === 'POST' && res.ok && botActive) this._scheduleSync();
+    if (res && request.method === 'POST' && res.ok && botActive) {
+      this._scheduleSync();
+      if (url.pathname === '/queue/vote') { try { const j = await res.clone().json(); await this._announceVote(j); } catch (e) { /* ignore */ } }
+    }
     return res || jsonResponse({ error: 'Not found' }, 404, origin);
   }
 
@@ -1372,6 +1422,7 @@ export class QueueRoom {
     if (q.current) {
       const payload = dcSquadsMessage(q);
       if (dc.squadsFor !== q.current.id || !dc.squadsMsgId) {
+        if (dc.squadsMsgId) { try { await edit(dc.squadsMsgId, { content: '*Series finished.*', components: [] }); } catch (e) { /* gone */ } }
         const m = await post(payload); dc.squadsMsgId = m.id; dc.squadsFor = q.current.id; dirty = true;
         // Tell the 8 players the series is ready: ping everyone we know a Discord account for, list the rest by name.
         try {
@@ -1494,25 +1545,33 @@ export class QueueRoom {
         return dcJson(r.ok ? { type: 7, data: { content: `✅ You're in as **${discordEscape(tag)}**. Change it anytime with /mytag.`, components: [] } } : fail(r));
       }
       if (id === 'q:tag:pick') return this._modal();
-      if (id === 'q:vote') {
+      if (id === 'q:vote' || id === 's:vote') {
         const tag = (await this._users())[uid];
         const q = await loadQueue(this.env, this.store);
-        if (!tag || !q.queue.some(p => normalizeName(p.name) === normalizeName(tag))) return dcJson(dcEphemeral('Only players who are checked in can vote.'));
-        const others = q.queue.filter(p => normalizeName(p.name) !== normalizeName(tag)).slice(0, 25);
-        if (q.queue.length < 3 || !others.length) return dcJson(dcEphemeral('Voting needs at least 3 people in the queue.'));
-        return dcJson(dcEphemeral('Who should be voted out? (Pick again to take your vote back.)', [dcRow([{ type: 3, custom_id: 'q:voteSel', placeholder: 'Choose a player…',
-          options: others.map(p => { const v = ((q.votes || {})[normalizeName(p.name)] || []).length; return { label: p.name.slice(0, 100), value: p.name.slice(0, 100), description: v ? `${v}/${votesNeeded(q)} votes` : undefined }; }) }])]));
+        const me = tag ? locateQueuePlayer(q, tag) : null;
+        if (!me) return dcJson(dcEphemeral('Only players who are checked in can vote.'));
+        let options;
+        if ((me.where === 's1' || me.where === 's2') && q.current && !q.current.approved) {
+          if (!q.queue.length) return dcJson(dcEphemeral('Nobody is waiting in the queue to take a spot, so there is nobody to vote in.'));
+          options = squadNames(q).filter(n => normalizeName(n) !== normalizeName(tag)).map(n => { const v = ((q.squadVotes || {})[normalizeName(n)] || []).length; return { label: n.slice(0, 100), value: n.slice(0, 100), description: `${v}/${squadVotesNeeded(q)} votes · next in queue takes the spot` }; });
+        } else if (me.where === 'q') {
+          if (q.queue.length < 3) return dcJson(dcEphemeral('Voting needs at least 3 people in the queue.'));
+          options = q.queue.filter(p => normalizeName(p.name) !== normalizeName(tag)).slice(0, 25).map(p => { const v = ((q.votes || {})[normalizeName(p.name)] || []).length; return { label: p.name.slice(0, 100), value: p.name.slice(0, 100), description: v ? `${v}/${votesNeeded(q)} votes` : undefined }; });
+        } else return dcJson(dcEphemeral('The squads are already approved — ask an admin to change them.'));
+        return dcJson(dcEphemeral('Who should be voted out? (Pick again to take your vote back.)', [dcRow([{ type: 3, custom_id: 'q:voteSel', placeholder: 'Choose a player…', options: options.slice(0, 25) }])]));
       }
       if (id === 'q:voteSel') {
         const tag = (await this._users())[uid];
         const r = await this._route('/queue/vote', { voter: tag || '', target: values[0] });
         const msg = r.ok ? (r.json.removed ? `🗳️ ${discordEscape(r.json.removed)} was voted out.` : '🗳️ Vote recorded (or taken back).') : '⚠️ ' + ((r.json && r.json.error) || 'Vote failed.');
+        if (r.ok) await this._announceVote(r.json);
         return dcJson({ type: 7, data: { content: msg, components: [] } });
       }
       if (id === 'q:end') {
         const q = await loadQueue(this.env, this.store);
         if (!q.current) return dcJson(dcEphemeral('There is no series in progress.'));
         const r = await this._route('/queue/finish', {});
+        if (r.ok) await this._log(uid, '🏁 Series ended');
         return dcJson(r.ok ? { type: 6 } : fail(r));
       }
       if (id === 'q:reset') {
@@ -1522,13 +1581,14 @@ export class QueueRoom {
       if (id === 'q:reset:ok') {
         if (!(await this._isStaff(it))) return dcJson(dcEphemeral('Only admins, moderators and enforcers can reset the queue.'));
         const r = await this._route('/queue/clear', { scope: 'all' }, true);
+        if (r.ok) await this._log(uid, '🔄 Queue reset');
         return dcJson({ type: 7, data: { content: r.ok ? '✅ Queue reset — a fresh check-in is open.' : '⚠️ ' + ((r.json && r.json.error) || 'Reset failed.'), components: [] } });
       }
       if (id === 's:approve' || id === 's:finish' || id === 's:maps') {
         const q = await loadQueue(this.env, this.store);
         let r;
         if (id === 's:approve') r = await this._route('/queue/approve', { id: q.current && q.current.id });
-        else if (id === 's:finish') r = await this._route('/queue/finish', {});
+        else if (id === 's:finish') { r = await this._route('/queue/finish', {}); if (r.ok) await this._log(uid, '🏁 Series ended'); }
         else r = await this._route('/queue/maps/generate', { bo: Number(values[0]) });
         return dcJson(r.ok ? { type: 6 } : fail(r));
       }
@@ -1568,6 +1628,28 @@ export class QueueRoom {
       } catch (e) { console.log('Could not read roles:', e && e.message); return false; }
     }
     return mine.some(id => cache.staff.includes(id));
+  }
+  // A player was voted out of the series and someone from the queue took the spot: say so and ping the newcomer.
+  async _announceVote(json) {
+    try {
+      if (!json || !json.replacedBy) return;
+      const dc = await this.state.storage.get('dc');
+      if (!dc || !dc.channelId) return;
+      const users = await this._users();
+      const id = Object.keys(users).find(u => normalizeName(users[u]) === normalizeName(json.replacedBy));
+      await dcApi(this.env, 'POST', `/channels/${dc.channelId}/messages`, {
+        content: `🗳️ **${discordEscape(json.removed)}** was voted out of the series — **${id ? `<@${id}>` : discordEscape(json.replacedBy)}** is in! Squads have been updated above.`,
+        allowed_mentions: { users: id ? [id] : [] },
+      });
+    } catch (e) { console.log('Vote notice failed:', e && e.message); }
+  }
+  // Short audit line in the queue channel (names the person without pinging them).
+  async _log(uid, text) {
+    try {
+      const dc = await this.state.storage.get('dc');
+      if (!dc || !dc.channelId) return;
+      await dcApi(this.env, 'POST', `/channels/${dc.channelId}/messages`, { content: `${text} by <@${uid}> · <t:${Math.floor(Date.now() / 1000)}:t>`, allowed_mentions: { parse: [] } });
+    } catch (e) { console.log('Audit line failed:', e && e.message); }
   }
   _modal() {
     return dcJson({ type: 9, data: { custom_id: 'q:tagModal', title: 'Your gamertag', components: [dcRow([{ type: 4, custom_id: 'tag', label: 'Gamertag (as it shows in game)', style: 1, min_length: 2, max_length: 24, required: true }])] } });

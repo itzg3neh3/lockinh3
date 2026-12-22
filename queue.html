@@ -314,7 +314,8 @@ async function voteRemove(target){
   try{
     const r=await api('/queue/vote',{method:'POST',body:JSON.stringify({voter:myName(),target})});
     applyState(r);
-    if(r.removed)setMsg('joinMsg',r.removed+' was voted out — a spot is open.','ok');
+    if(r.removed&&r.replacedBy)setMsg('joinMsg',r.removed+' was voted out of the series — '+r.replacedBy+' takes the spot.','ok');
+    else if(r.removed)setMsg('joinMsg',r.removed+' was voted out — a spot is open.','ok');
   }catch(e){setMsg('joinMsg',e.message,'err');}
 }
 async function leaveQueue(name){
@@ -400,7 +401,20 @@ function render(){
           if(m.role&&!m.neutral){const r=document.createElement('span');r.className='tag';r.textContent=m.role;p.appendChild(r);}
           if(m.neutral){const r=document.createElement('span');r.className='tag';r.textContent='New / Neutral';p.appendChild(r);}
         }
-        if(swapMode())p.onclick=()=>pickPlayer(n);d.appendChild(p);
+        if(swapMode())p.onclick=()=>pickPlayer(n);
+        // vote a player out of the series (before it's approved): the longest-waiting person in the queue takes the spot
+        if(!cur.approved){
+          const inSquads=[...cur.squad1,...cur.squad2].some(x=>norm(x)===mine);
+          const vs=(cur.votes&&cur.votes[n])||[];
+          if(inSquads&&norm(n)!==mine&&(S.queue||[]).length>0){
+            const iVoted=vs.some(v=>norm(v)===mine);
+            const vb=document.createElement('button');vb.className='btn btn-small'+(iVoted?' btn-danger':'');vb.style.marginLeft='auto';
+            vb.textContent=(iVoted?'Voted ':'Vote out ')+vs.length+'/'+(cur.votesNeeded||4);
+            vb.title='Vote to remove this player — the next person in the queue takes their spot';
+            vb.onclick=ev=>{ev.stopPropagation();voteRemove(n);};p.appendChild(vb);
+          }else if(vs.length){const vt=document.createElement('span');vt.className='q-wait';vt.style.marginLeft='auto';vt.textContent='votes '+vs.length+'/'+(cur.votesNeeded||4);p.appendChild(vt);}
+        }
+        d.appendChild(p);
       });
       box.appendChild(d);
     });
