@@ -1110,7 +1110,7 @@ function dcQueueMessage(q) {
       title: q.current ? '⏳ In For Next Series' : '🔒 Lock in H3 — 4v4 Check-In',
       description: (lines.join('\n') || '*Nobody is checked in yet — hit **Join**!*').slice(0, 3800),
       color: 0x5ee1ff,
-      footer: { text: `${q.queue.length}/${QUEUE_SIZE} checked in · squads are generated at ${QUEUE_SIZE} · build r6` },
+      footer: { text: `${q.queue.length}/${QUEUE_SIZE} checked in · squads are generated at ${QUEUE_SIZE} · build r7` },
     }],
     components: [dcRow([
       dcBtn('Join', 'q:join', 3), dcBtn('Leave', 'q:leave', 4),
@@ -1167,6 +1167,34 @@ async function dcMatchTag(env, display) {
   const lb = await sqLoadLeaderboard(env);
   for (const p of Object.values(lb)) { const n = p && (p.displayName || p.name); if (n && normalizeName(n) === k) return n; }
   return null;
+}
+function dcLev(a, b) {
+  const m = a.length, n = b.length; if (!m) return n; if (!n) return m;
+  let prev = Array.from({ length: n + 1 }, (_, j) => j);
+  for (let i = 1; i <= m; i++) {
+    const cur = [i];
+    for (let j = 1; j <= n; j++) cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    prev = cur;
+  }
+  return prev[n];
+}
+// Leaderboard tags that look like what the person typed (e.g. "kazarian" -> "Kazarian007").
+async function dcSuggestTags(env, typed) {
+  const t = normalizeName(cleanQueueName(typed));
+  if (t.length < 3) return [];
+  const lb = await sqLoadLeaderboard(env);
+  const found = [];
+  for (const p of Object.values(lb)) {
+    const n = p && p.displayName; if (!n) continue;
+    const k = normalizeName(n); if (k.length < 3) continue;
+    const ratio = Math.min(k.length, t.length) / Math.max(k.length, t.length);
+    let score = 0;
+    if (k.startsWith(t) || t.startsWith(k)) score = 3 + ratio;
+    else if (k.includes(t) || t.includes(k)) score = 2 + ratio;
+    else if (k.length >= 5 && t.length >= 5 && dcLev(k, t) <= 2) score = 1 + ratio;
+    if (score) found.push({ score, n, played: p.seriesPlayed || 0 });
+  }
+  return found.sort((a, b) => b.score - a.score || b.played - a.played).slice(0, 3).map(f => f.n);
 }
 async function dcTagChoices(env, typed) {
   const t = String(typed || '').toLowerCase();
@@ -1464,16 +1492,25 @@ export class QueueRoom {
     const T = it.type;
     const ack = text => (T === 3 ? { type: 6 } : dcEphemeral(text));
     const fail = (r, fallback) => dcEphemeral('⚠️ ' + ((r && r.json && r.json.error) || fallback || 'That did not work.'));
-    const tagPrompt = () => {
+    const suggestPrompt = (typed, suggestions) => dcJson(dcEphemeral(
+      `I couldn't find **${discordEscape(typed)}** on the leaderboard. Is one of these you?`,
+      [dcRow([
+        ...suggestions.map(n => dcBtn(n.slice(0, 80), ('q:tag:ok:' + n).slice(0, 100), 3)),
+        dcBtn(`Join as "${typed}" (new)`.slice(0, 80), ('q:tag:ok:' + typed).slice(0, 100), 2),
+        dcBtn('Type a different tag', 'q:tag:pick', 2),
+      ].slice(0, 5))]));
+    const tagPrompt = async () => {
       const clean = cleanQueueName(display);
       if (!clean) return this._modal();
+      const sug = await dcSuggestTags(this.env, clean);
+      if (sug.length) return suggestPrompt(clean, sug);
       return dcJson(dcEphemeral(`I couldn't match **${discordEscape(clean)}** to a gamertag on the leaderboard. Join as **${discordEscape(clean)}**, or use a different tag?`, [dcRow([
         dcBtn(`Join as ${clean}`.slice(0, 80), ('q:tag:ok:' + clean).slice(0, 100), 3), dcBtn('Use a different tag', 'q:tag:pick', 2)])]));
     };
     const join = async () => {
       const users = await this._users();
       let tag = users[uid];
-      if (!tag) { tag = await dcMatchTag(this.env, display); if (tag) await this._setTag(uid, tag); else return tagPrompt(); }
+      if (!tag) { tag = await dcMatchTag(this.env, display); if (tag) await this._setTag(uid, tag); else return await tagPrompt(); }
       const r = await this._route('/queue/join', { name: tag });
       return dcJson(r.ok ? ack(`✅ You're checked in as **${discordEscape(tag)}**.`) : fail(r));
     };
@@ -1511,8 +1548,12 @@ export class QueueRoom {
         const tag = cleanQueueName(opt);
         if (!tag) return dcJson(dcEphemeral('Type your gamertag.'));
         const match = await dcMatchTag(this.env, tag);
-        await this._setTag(uid, match || tag);
-        return dcJson(dcEphemeral(`✅ The queue will use **${discordEscape(match || tag)}** for you.${match ? '' : " (That tag isn't on the leaderboard yet — fine for new players.)"}`));
+        const finalTag = match || tag;
+        const oldTag = (await this._users())[uid];
+        await this._setTag(uid, finalTag);
+        const renamed = await this._renameEntry(uid, oldTag, finalTag);
+        const sug = match ? [] : await dcSuggestTags(this.env, tag);
+        return dcJson(dcEphemeral(`✅ The queue will use **${discordEscape(finalTag)}** for you.${renamed ? ' I also updated your spot in the queue/series.' : ''}${match ? '' : sug.length ? ` ⚠️ That isn't on the leaderboard — did you mean ${sug.map(n => `**${discordEscape(n)}**`).join(', ')}? Run /mytag again with the right one.` : " (That tag isn't on the leaderboard yet — fine for new players.)"}`));
       }
       return dcJson(dcEphemeral('Unknown command.'));
     }
@@ -1526,7 +1567,8 @@ export class QueueRoom {
       const val = it.data.components[0].components[0].value;
       const clean = cleanQueueName(val);
       if (!clean) return dcJson(dcEphemeral('Type your gamertag.'));
-      const tag = (await dcMatchTag(this.env, clean)) || clean;
+      let tag = await dcMatchTag(this.env, clean);
+      if (!tag) { const sug = await dcSuggestTags(this.env, clean); if (sug.length) return suggestPrompt(clean, sug); tag = clean; }
       await this._setTag(uid, tag);
       const r = await this._route('/queue/join', { name: tag });
       return dcJson(r.ok ? dcEphemeral(`✅ You're in as **${discordEscape(tag)}**. Change it anytime with /mytag.`) : fail(r));
@@ -1642,6 +1684,24 @@ export class QueueRoom {
         allowed_mentions: { users: id ? [id] : [] },
       });
     } catch (e) { console.log('Vote notice failed:', e && e.message); }
+  }
+  // Someone corrected their gamertag while checked in: rename their queue entry / draft squad slot (keeps their place).
+  async _renameEntry(uid, oldTag, newTag) {
+    if (!oldTag || normalizeName(oldTag) === normalizeName(newTag)) return false;
+    const q = await loadQueue(this.env, this.store);
+    const kn = normalizeName(newTag), ko = normalizeName(oldTag);
+    if (locateQueuePlayer(q, kn)) return false; // new tag is already checked in somewhere
+    const users = await this._users();
+    if (Object.keys(users).some(id => id !== uid && normalizeName(users[id]) === ko)) return false; // another Discord account uses the old tag too
+    let changed = false;
+    q.queue.forEach(p => { if (normalizeName(p.name) === ko) { p.name = newTag; changed = true; } });
+    if (q.current && !q.current.approved) {
+      const sub = arr => arr.map(n => (normalizeName(n) === ko ? (changed = true, newTag) : n));
+      q.current.squad1 = sub(q.current.squad1); q.current.squad2 = sub(q.current.squad2);
+      if (changed) await rescoreQueueCurrent(this.env, q);
+    }
+    if (changed) { await saveQueue(this.env, q, this.store); this._scheduleSync(); }
+    return changed;
   }
   // Short audit line in the queue channel (names the person without pinging them).
   async _log(uid, text) {
