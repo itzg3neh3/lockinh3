@@ -1110,7 +1110,7 @@ function dcQueueMessage(q) {
       title: q.current ? '⏳ In For Next Series' : '🔒 Lock in H3 — 4v4 Check-In',
       description: (lines.join('\n') || '*Nobody is checked in yet — hit **Join**!*').slice(0, 3800),
       color: 0x5ee1ff,
-      footer: { text: `${q.queue.length}/${QUEUE_SIZE} checked in · squads are generated at ${QUEUE_SIZE} · build r7` },
+      footer: { text: `${q.queue.length}/${QUEUE_SIZE} checked in · squads are generated at ${QUEUE_SIZE} · build r8` },
     }],
     components: [dcRow([
       dcBtn('Join', 'q:join', 3), dcBtn('Leave', 'q:leave', 4),
@@ -1423,7 +1423,10 @@ export class QueueRoom {
     }
     const dc = await this.state.storage.get('dc');
     const botActive = !!(this.env.DISCORD_BOT_TOKEN && dc && dc.channelId);
+    let webName = null;
+    if (request.method === 'POST' && (url.pathname === '/queue/join' || url.pathname === '/queue/leave')) { try { webName = (await request.clone().json()).name; } catch (e) { /* ignore */ } }
     const res = await handleQueueRoute({ request, url, env: this.env, ctx: this._ctx(botActive), origin, store: this.store, isAdmin });
+    if (webName && res && res.ok) await this._setIn(webName, null);
     if (res && request.method === 'POST' && res.ok && botActive) {
       this._scheduleSync();
       if (url.pathname === '/queue/vote') { try { const j = await res.clone().json(); await this._announceVote(j); } catch (e) { /* ignore */ } }
@@ -1454,9 +1457,7 @@ export class QueueRoom {
         const m = await post(payload); dc.squadsMsgId = m.id; dc.squadsFor = q.current.id; dirty = true;
         // Tell the 8 players the series is ready: ping everyone we know a Discord account for, list the rest by name.
         try {
-          const users = await this._users();
-          const byTag = {};
-          Object.keys(users).forEach(id => { byTag[normalizeName(users[id])] = id; });
+          const byTag = (await this.state.storage.get('dcin')) || {};
           const ids = [], names = [];
           [...q.current.squad1, ...q.current.squad2].forEach(n => { const id = byTag[normalizeName(n)]; if (id) ids.push(id); else names.push(n); });
           const unique = [...new Set(ids)];
@@ -1478,8 +1479,19 @@ export class QueueRoom {
     const request = new Request('https://queue.internal' + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
     const res = await handleQueueRoute({ request, url: new URL(request.url), env: this.env, ctx: this._ctx(!!(dc && dc.channelId)), origin: null, store: this.store, isAdmin: !!isAdmin });
     const json = res ? await res.json().catch(() => ({})) : { error: 'Not found' };
-    if (res && res.ok) this._scheduleSync();
+    if (res && res.ok) {
+      if (path === '/queue/join' && body && body.by) await this._setIn(body.name, body.by);
+      if (path === '/queue/leave' && body && body.name) await this._setIn(body.name, null);
+      this._scheduleSync();
+    }
     return { ok: !!(res && res.ok), status: res ? res.status : 404, json };
+  }
+  // Which Discord account actually checked in as this tag (only these get pinged; a saved /mytag alone never does).
+  async _setIn(tag, uid) {
+    const m = (await this.state.storage.get('dcin')) || {};
+    const k = normalizeName(tag || '');
+    if (uid) m[k] = uid; else delete m[k];
+    await this.state.storage.put('dcin', m);
   }
   async _users() { return (await this.state.storage.get('dcusers')) || {}; }
   async _setTag(uid, tag) { const u = await this._users(); u[uid] = tag; await this.state.storage.put('dcusers', u); }
@@ -1511,7 +1523,7 @@ export class QueueRoom {
       const users = await this._users();
       let tag = users[uid];
       if (!tag) { tag = await dcMatchTag(this.env, display); if (tag) await this._setTag(uid, tag); else return await tagPrompt(); }
-      const r = await this._route('/queue/join', { name: tag });
+      const r = await this._route('/queue/join', { name: tag, by: uid });
       return dcJson(r.ok ? ack(`✅ You're checked in as **${discordEscape(tag)}**.`) : fail(r));
     };
     const leave = async () => {
@@ -1570,7 +1582,7 @@ export class QueueRoom {
       let tag = await dcMatchTag(this.env, clean);
       if (!tag) { const sug = await dcSuggestTags(this.env, clean); if (sug.length) return suggestPrompt(clean, sug); tag = clean; }
       await this._setTag(uid, tag);
-      const r = await this._route('/queue/join', { name: tag });
+      const r = await this._route('/queue/join', { name: tag, by: uid });
       return dcJson(r.ok ? dcEphemeral(`✅ You're in as **${discordEscape(tag)}**. Change it anytime with /mytag.`) : fail(r));
     }
     // buttons + selects
@@ -1583,7 +1595,7 @@ export class QueueRoom {
         const tag = cleanQueueName(id.slice('q:tag:ok:'.length));
         if (!tag) return dcJson(dcEphemeral('Type your gamertag.'));
         await this._setTag(uid, tag);
-        const r = await this._route('/queue/join', { name: tag });
+        const r = await this._route('/queue/join', { name: tag, by: uid });
         return dcJson(r.ok ? { type: 7, data: { content: `✅ You're in as **${discordEscape(tag)}**. Change it anytime with /mytag.`, components: [] } } : fail(r));
       }
       if (id === 'q:tag:pick') return this._modal();
@@ -1677,8 +1689,7 @@ export class QueueRoom {
       if (!json || !json.replacedBy) return;
       const dc = await this.state.storage.get('dc');
       if (!dc || !dc.channelId) return;
-      const users = await this._users();
-      const id = Object.keys(users).find(u => normalizeName(users[u]) === normalizeName(json.replacedBy));
+      const id = ((await this.state.storage.get('dcin')) || {})[normalizeName(json.replacedBy)];
       await dcApi(this.env, 'POST', `/channels/${dc.channelId}/messages`, {
         content: `🗳️ **${discordEscape(json.removed)}** was voted out of the series — **${id ? `<@${id}>` : discordEscape(json.replacedBy)}** is in! Squads have been updated above.`,
         allowed_mentions: { users: id ? [id] : [] },
