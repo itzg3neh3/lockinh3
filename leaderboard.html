@@ -622,7 +622,7 @@ function calcWeightedObjScore(p,totals){
 }
 
 // Calculates both All-Time MVP (best) and All-Time Top Shitter (worst) using the same
-// weighting: 35% KDA / 25% +/- / 15% K/D / 25% OBJ (flag caps, ball time, hill time weighted equally)
+// weighting: 35% KDA / 20% +/- / 15% K/D / 15% Assists / 15% OBJ (Slayer-only: 35/25/15/25 Assists)
 function calcAllTimeExtremes(pool,totals,hasObj){
   if(!pool.length)return{best:null,worst:null};
   const kdas=pool.map(p=>p.deaths>0?(p.kills+p.assists)/p.deaths:(p.kills+p.assists));
@@ -630,12 +630,14 @@ function calcAllTimeExtremes(pool,totals,hasObj){
   // more series played, since even a small per-series deficit compounds over a larger sample.
   const pms=pool.map(p=>p.seriesPlayed>0?(p.kills-p.deaths)/p.seriesPlayed:(p.kills-p.deaths));
   const kds=pool.map(p=>p.deaths>0?p.kills/p.deaths:p.kills);
+  const asts=pool.map(p=>p.seriesPlayed>0?p.assists/p.seriesPlayed:p.assists);
   const minVal=arr=>Math.min(...arr);
   const maxVal=arr=>Math.max(...arr);
   const normalize=(val,mn,mx)=>mx===mn?0.5:(val-mn)/(mx-mn);
   const kdaMin=minVal(kdas),kdaMax=maxVal(kdas);
   const pmMin=minVal(pms),pmMax=maxVal(pms);
   const kdMin=minVal(kds),kdMax=maxVal(kds);
+  const astMin=minVal(asts),astMax=maxVal(asts);
   const objScores=pool.map(p=>hasObj?calcWeightedObjScore(p,totals):0);
   const objMin=minVal(objScores),objMax=maxVal(objScores);
   let best=null,bestScore=-Infinity,worst=null,worstScore=Infinity;
@@ -644,7 +646,8 @@ function calcAllTimeExtremes(pool,totals,hasObj){
     const nPM=normalize(pms[i],pmMin,pmMax);
     const nKD=normalize(kds[i],kdMin,kdMax);
     const nObj=hasObj?normalize(objScores[i],objMin,objMax):0;
-    const score=hasObj?nKDA*0.35+nPM*0.25+nKD*0.15+nObj*0.25:nKDA*0.45+nPM*0.35+nKD*0.2;
+    const nAst=normalize(asts[i],astMin,astMax);
+    const score=hasObj?nKDA*0.35+nPM*0.20+nKD*0.15+nAst*0.15+nObj*0.15:nKDA*0.35+nPM*0.25+nKD*0.15+nAst*0.25;
     if(score>bestScore){bestScore=score;best=p;}
     if(score<worstScore){worstScore=score;worst=p;}
   });

@@ -361,7 +361,7 @@ function aggregatePlayersW(games, squad1, squad2) {
 }
 
 // Best (Series MVP) and worst (Top Shitter) via the same weighted formula used
-// in index.html: 35% KDA + 25% +/- + 15% K/D + 25% OBJ (equal-weighted across
+// in index.html: 35% KDA + 20% +/- + 15% K/D + 15% Assists + 15% OBJ (equal-weighted across
 // flag caps / hill time / ball time), falling back to 45/35/20 when a series
 // has no OBJ games at all (which is always true for 2v2, since it's Slayer-only).
 function calcSeriesExtremesW(players) {
@@ -369,11 +369,13 @@ function calcSeriesExtremesW(players) {
   const kdas = players.map(p => p.deaths > 0 ? (p.kills + p.assists) / p.deaths : (p.kills + p.assists));
   const pms = players.map(p => p.kills - p.deaths);
   const kds = players.map(p => p.deaths > 0 ? p.kills / p.deaths : p.kills);
+  const asts = players.map(p => p.assists);
   const minVal = arr => Math.min(...arr), maxVal = arr => Math.max(...arr);
   const normalize = (v, mn, mx) => mx === mn ? 0.5 : (v - mn) / (mx - mn);
   const kdaMin = minVal(kdas), kdaMax = maxVal(kdas);
   const pmMin = minVal(pms), pmMax = maxVal(pms);
   const kdMin = minVal(kds), kdMax = maxVal(kds);
+  const astMin = minVal(asts), astMax = maxVal(asts);
   const tb = players.reduce((s, p) => s + p.ballSecs, 0);
   const tc = players.reduce((s, p) => s + p.flagCaps, 0);
   const th = players.reduce((s, p) => s + p.hillSecs, 0);
@@ -393,7 +395,8 @@ function calcSeriesExtremesW(players) {
     const nPM = normalize(pms[i], pmMin, pmMax);
     const nKD = normalize(kds[i], kdMin, kdMax);
     const nObj = hasObj ? normalize(objScores[i], objMin, objMax) : 0;
-    const score = hasObj ? nKDA * 0.35 + nPM * 0.25 + nKD * 0.15 + nObj * 0.25 : nKDA * 0.45 + nPM * 0.35 + nKD * 0.2;
+    const nAst = normalize(asts[i], astMin, astMax);
+    const score = hasObj ? nKDA * 0.35 + nPM * 0.20 + nKD * 0.15 + nAst * 0.15 + nObj * 0.15 : nKDA * 0.35 + nPM * 0.25 + nKD * 0.15 + nAst * 0.25;
     if (score > bestScore) { bestScore = score; best = p; }
     if (score < worstScore) { worstScore = score; worst = p; }
   });
