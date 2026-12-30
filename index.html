@@ -464,9 +464,29 @@ analyzeBtn.addEventListener('click',async()=>{
     progressWrap.style.display='none';analyzeBtn.innerHTML='Analyze Series';analyzeBtn.disabled=false;
     if(!results.length){showError('Could not analyze any screenshots.\n\nErrors:\n'+errors.map(e=>`Game ${e.gameNumber}: ${e.message}`).join('\n'));return;}
     if(currentMode==='1v1'){renderReport1v1(results,errors);return;}
-    prepareNameReview(results,errors,currentMode);
+    applyAutoMerges(results).finally(()=>prepareNameReview(results,errors,currentMode));
   },400);
 });
+// Tags you have merged before are switched to the main tag automatically (rules live on the Worker).
+async function applyAutoMerges(games){
+  try{
+    const r=await fetch(WORKER_URL+'/aliases');if(!r.ok)return;
+    const map={};((await r.json()).aliases||[]).forEach(a=>{map[(a.from||'').toLowerCase().replace(/[^a-z0-9]/g,'')]=a;});
+    if(!Object.keys(map).length)return;
+    const done={};
+    games.forEach(g=>['redTeam','blueTeam'].forEach(tk=>(g[tk]||[]).forEach(p=>{
+      if(!p||!p.name)return;const a=map[p.name.toLowerCase().replace(/[^a-z0-9]/g,'')];
+      if(a&&a.to){done[p.name]=a.to;p.name=a.to;}
+    })));
+    const list=Object.keys(done);
+    if(list.length)showAutoMergeToast('Auto-merged: '+list.map(n=>n+' → '+done[n]).join(', '));
+  }catch(e){/* rules unavailable: carry on with the names as read */}
+}
+function showAutoMergeToast(text){
+  const t=document.createElement('div');t.textContent=text;
+  t.style.cssText='position:fixed;left:50%;bottom:24px;transform:translateX(-50%);max-width:90vw;background:#14301f;color:#4ade80;border:1px solid rgba(74,222,128,0.4);padding:10px 16px;border-radius:8px;font-size:14px;z-index:9999;box-shadow:0 6px 24px rgba(0,0,0,0.5)';
+  document.body.appendChild(t);setTimeout(()=>t.remove(),9000);
+}
 async function callClaude(b64,mediaType,gameNum,mode){
   let prompt='';
   if(mode==='1v1'){

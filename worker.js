@@ -192,6 +192,36 @@ async function relabelPlayerInHistory(env, ctx, mode, oldName, newName) {
 }
 
 
+
+// ── Auto-merge rules ("aliases") ─────────────────────────────────────────
+// Every time two tags are merged, the old tag is remembered as an alias of the main tag, so in
+// future series the old tag is switched to the main tag automatically. Stored under one KV key.
+async function loadAliases(env) {
+  try { const raw = await env.REPORTS.get('aliases'); return raw ? JSON.parse(raw) : {}; } catch (e) { return {}; }
+}
+async function saveAliases(env, a) { await env.REPORTS.put('aliases', JSON.stringify(a)); }
+function addAliasRule(aliases, fromName, toName) {
+  const fk = normalizeName(fromName), tk = normalizeName(toName);
+  if (!fk || !tk || fk === tk) return aliases;
+  Object.keys(aliases).forEach(k => {
+    if (normalizeName(aliases[k].to) === fk) aliases[k].to = toName;   // A->B then B->C: A now points at C
+    if (k === tk) delete aliases[k];                                    // never let two rules point at each other
+  });
+  aliases[fk] = { from: fromName, to: toName };
+  return aliases;
+}
+// Switches any aliased tag to its main tag inside a games array (in place). Returns the changes made.
+function applyAliasesToGames(games, aliases) {
+  const changes = {};
+  if (!aliases || !Object.keys(aliases).length) return changes;
+  (games || []).forEach(g => ['redTeam', 'blueTeam'].forEach(tk => (g[tk] || []).forEach(p => {
+    if (!p || !p.name) return;
+    const a = aliases[normalizeName(p.name)];
+    if (a && a.to) { changes[a.from] = a.to; p.name = a.to; }
+  })));
+  return changes;
+}
+
 // Renames one player inside one series: its History entry and its saved report. Name-only.
 async function renamePlayerInOneSeries(env, historyKey, oldName, newName) {
   const newClean = String(newName || '').trim();
@@ -235,11 +265,26 @@ async function findSplitCandidates(env, ctx, mode, fromName, toName) {
   const target = Object.values(lb).find(p => p && normalizeName(p.displayName || '') === toKey) || lb[toKey] || null;
   const { list, raws } = await loadHistory(env, ctx);
   const cands = [];
+  // Series that already carry the real player's own name (e.g. the merge skipped them because both
+  // names were in the series): their stats are already accounted for, so subtract them first.
+  const already = { n: 0, kills: 0, deaths: 0, assists: 0 };
   for (let i = 0; i < list.length; i++) {
     if (!raws[i]) continue;
     let e; try { e = JSON.parse(raws[i]); } catch (x) { continue; }
     if ((e.mode || '4v4') !== mode) continue;
     const names = [...(e.squad1 || []), ...(e.squad2 || [])];
+    if (!e.removedFromLeaderboard && names.some(n => normalizeName(n) === toKey)) {
+      const rr0 = e.reportId ? await env.REPORTS.get(e.reportId) : null;
+      if (rr0) {
+        try {
+          let k = 0, d = 0, a = 0, found = false;
+          (JSON.parse(rr0) || []).forEach(g => ['redTeam', 'blueTeam'].forEach(tk => (g[tk] || []).forEach(p => {
+            if (p.name && normalizeName(p.name) === toKey) { k += p.kills || 0; d += p.deaths || 0; a += p.assists || 0; found = true; }
+          })));
+          if (found) { already.n++; already.kills += k; already.deaths += d; already.assists += a; }
+        } catch (x) { /* unreadable report */ }
+      }
+    }
     if (!names.some(n => normalizeName(n) === fromKey)) continue;
     const c = { key: list[i].name, playedAt: e.playedAt, squad1: e.squad1 || [], squad2: e.squad2 || [], squad1Wins: e.squad1Wins, squad2Wins: e.squad2Wins, removed: !!e.removedFromLeaderboard, both: names.some(n => normalizeName(n) === toKey), kills: null, deaths: null, assists: null };
     const rr = e.reportId ? await env.REPORTS.get(e.reportId) : null;
@@ -255,18 +300,20 @@ async function findSplitCandidates(env, ctx, mode, fromName, toName) {
     cands.push(c);
   }
   cands.sort((x, y) => String(y.playedAt).localeCompare(String(x.playedAt)));
-  const out = { target: target ? { displayName: target.displayName, seriesPlayed: target.seriesPlayed, kills: target.kills, deaths: target.deaths, assists: target.assists } : null, candidates: cands, suggested: [], matches: 0 };
+  const need = target ? { n: target.seriesPlayed - already.n, kills: target.kills - already.kills, deaths: target.deaths - already.deaths, assists: target.assists - already.assists } : null;
+  const out = { target: target ? { displayName: target.displayName, seriesPlayed: target.seriesPlayed, kills: target.kills, deaths: target.deaths, assists: target.assists } : null, already, need, candidates: cands, suggested: [], matches: 0 };
   if (!target) return out;
+  if (need.n < 1 || need.kills < 0 || need.deaths < 0 || need.assists < 0) return out;
   const pool = cands.filter(c => !c.removed && !c.both && c.kills !== null);
-  if (pool.length > 24 || target.seriesPlayed > pool.length) return out;
+  if (pool.length > 24 || need.n > pool.length) return out;
   // exact subset search: right number of series and exactly matching kills, deaths and assists
   let matches = 0, first = null;
   const pick = [];
   const dfs = (i, n, k, d, a) => {
     if (matches > 50) return;
-    if (n === target.seriesPlayed) { if (k === target.kills && d === target.deaths && a === target.assists) { matches++; if (!first) first = pick.slice(); } return; }
-    if (i >= pool.length || pool.length - i < target.seriesPlayed - n) return;
-    if (k > target.kills || d > target.deaths || a > target.assists) return;
+    if (n === need.n) { if (k === need.kills && d === need.deaths && a === need.assists) { matches++; if (!first) first = pick.slice(); } return; }
+    if (i >= pool.length || pool.length - i < need.n - n) return;
+    if (k > need.kills || d > need.deaths || a > need.assists) return;
     pick.push(pool[i].key); dfs(i + 1, n + 1, k + pool[i].kills, d + pool[i].deaths, a + pool[i].assists); pick.pop();
     dfs(i + 1, n, k, d, a);
   };
@@ -1198,7 +1245,7 @@ function dcQueueMessage(q) {
       title: q.current ? '⏳ In For Next Series' : '🔒 Lock in H3 — 4v4 Check-In',
       description: (lines.join('\n') || '*Nobody is checked in yet — hit **Join**!*').slice(0, 3800),
       color: 0x5ee1ff,
-      footer: { text: `${q.queue.length}/${QUEUE_SIZE} checked in · squads are generated at ${QUEUE_SIZE} · build r10` },
+      footer: { text: `${q.queue.length}/${QUEUE_SIZE} checked in · squads are generated at ${QUEUE_SIZE} · build r12` },
     }],
     components: [dcRow([
       dcBtn('Join', 'q:join', 3), dcBtn('Leave', 'q:leave', 4),
@@ -1988,6 +2035,7 @@ export default {
         const { games, seriesWinner, force, mode } = await request.json();
         if (!Array.isArray(games)) throw new Error('Invalid data');
         const resolvedMode = mode === '2v2' ? '2v2' : mode === '1v1' ? '1v1' : '4v4';
+        applyAliasesToGames(games, await loadAliases(env)); // safety net: old merged tags become the main tag
 
         const fingerprint = await createFingerprint(games);
         const hash = await hashString(fingerprint);
@@ -2110,7 +2158,7 @@ export default {
     if (request.method === 'POST' && url.pathname === '/leaderboard/merge') {
       if (!await validateAdminToken(request, env)) return jsonResponse({ error: 'Unauthorized' }, 401, origin);
       try {
-        const { fromKey, toKey, mode } = await request.json();
+        const { fromKey, toKey, mode, remember } = await request.json();
         if (!fromKey || !toKey) throw new Error('fromKey and toKey required');
         if (fromKey === toKey) throw new Error('Cannot merge a player into themselves');
         const resolvedMode = mode === '2v2' ? '2v2' : mode === '1v1' ? '1v1' : '4v4';
@@ -2143,6 +2191,10 @@ export default {
         delete leaderboard[fromKey];
         await env.REPORTS.put(lbKey(resolvedMode), JSON.stringify(leaderboard));
         await saveSnapshot(leaderboard, env, resolvedMode);
+        let ruleAdded = false;
+        if (remember !== false) {
+          try { await saveAliases(env, addAliasRule(await loadAliases(env), fromDisplayName, to.displayName || toKey)); ruleAdded = true; } catch (e) { /* non-fatal */ }
+        }
         // The merge itself is done and saved. Relabelling History is a separate, name-only
         // step: if it fails, the leaderboard is still correct and the Rename in History
         // tool can finish the job, so a failure here is reported rather than thrown.
@@ -2150,7 +2202,7 @@ export default {
         try {
           history = await relabelPlayerInHistory(env, ctx, resolvedMode, fromDisplayName, to.displayName || toKey);
         } catch (e) { historyError = e.message; }
-        return jsonResponse({ status: 'merged', history, historyError }, 200, origin);
+        return jsonResponse({ status: 'merged', history, historyError, ruleAdded }, 200, origin);
       } catch (err) {
         return jsonResponse({ error: err.message }, 500, origin);
       }
@@ -2272,6 +2324,32 @@ export default {
       }
     }
 
+    // ── Auto-merge rules ─────────────────────────────────────────────────
+    if (request.method === 'GET' && url.pathname === '/aliases') {
+      const a = await loadAliases(env);
+      return jsonResponse({ aliases: Object.values(a) }, 200, origin);
+    }
+    if (request.method === 'POST' && url.pathname === '/aliases/add') {
+      if (!await validateAdminToken(request, env)) return jsonResponse({ error: 'Unauthorized' }, 401, origin);
+      try {
+        const { from, to } = await request.json();
+        const f = String(from || '').trim(), t = String(to || '').trim();
+        if (!f || !t) throw new Error('Both names are required');
+        if (normalizeName(f) === normalizeName(t)) throw new Error('The two names are the same');
+        await saveAliases(env, addAliasRule(await loadAliases(env), f, t));
+        return jsonResponse({ status: 'added', aliases: Object.values(await loadAliases(env)) }, 200, origin);
+      } catch (err) { return jsonResponse({ error: err.message }, 500, origin); }
+    }
+    if (request.method === 'POST' && url.pathname === '/aliases/remove') {
+      if (!await validateAdminToken(request, env)) return jsonResponse({ error: 'Unauthorized' }, 401, origin);
+      try {
+        const { from } = await request.json();
+        const a = await loadAliases(env);
+        delete a[normalizeName(from || '')];
+        await saveAliases(env, a);
+        return jsonResponse({ status: 'removed', aliases: Object.values(a) }, 200, origin);
+      } catch (err) { return jsonResponse({ error: err.message }, 500, origin); }
+    }
     // ── POST /history/rename-in-series ───────────────────────────────────
     // Fixes a wrong name inside ONE series only (its History entry and saved report).
     // Name-only: never touches leaderboard totals and never touches any other series.

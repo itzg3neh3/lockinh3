@@ -363,18 +363,19 @@
         <div class="admin-msg" id="renamePlayerMsg"></div>
       </div>
       <div class="admin-section">
-        <div class="admin-section-title">🔀 Merge Duplicate Players</div>
-        <p style="font-size:13px;color:var(--muted);margin-bottom:1rem">Select the incorrect duplicate and the correct name to merge into.</p>
+        <div class="admin-section-title">🤖 Auto-Merge Rules</div>
+        <p style="font-size:13px;color:var(--muted);margin-bottom:0.75rem">Every merge adds a rule here, so in future series the old tag is switched to the main tag automatically. Remove a rule if a merge was a mistake. You can also add a rule by hand.</p>
+        <div id="aliasList" style="margin-bottom:0.75rem"><div style="font-size:13px;color:var(--muted)">Loading rules...</div></div>
         <div class="merge-form">
-          <div><label>Duplicate / Wrong Name</label><select class="merge-select" id="mergeFrom"></select></div>
-          <div><label>Correct Name (merge into)</label><select class="merge-select" id="mergeTo"></select></div>
-          <button class="admin-btn" onclick="doMerge()" style="margin-bottom:0">Merge</button>
+          <div><label>Old / wrong tag</label><input type="text" class="admin-input" id="aliasFrom" placeholder="e.g. Kartiaer"></div>
+          <div><label>Main tag</label><input type="text" class="admin-input" id="aliasTo" placeholder="e.g. Xipher Eden"></div>
+          <button class="admin-btn" onclick="addAlias()" style="margin-bottom:0">Add rule</button>
         </div>
-        <div class="admin-msg" id="mergeMsg"></div>
+        <div class="admin-msg" id="aliasMsg"></div>
       </div>
       <div class="admin-section">
         <div class="admin-section-title">↩️ Undo a Merge in History</div>
-        <p style="font-size:13px;color:var(--muted);margin-bottom:1rem">Use this after you restored a backup to undo a wrong merge. The backup fixes the leaderboard totals, but the merged player's old series still show the other name in History. Pick the name those series show now, and the real player they belong to. It finds the series whose stats add up to that player's totals and renames them back.</p>
+        <p style="font-size:13px;color:var(--muted);margin-bottom:1rem">Use this after you restored a backup to undo a wrong merge. The backup fixes the leaderboard totals, but the merged player's old series still show the other name in History. Pick the name those series show now, and the real player they belong to. It finds the series whose stats add up to that player's totals and renames them back. If you undid a merge, also remove its rule under Auto-Merge Rules.</p>
         <div class="merge-form">
           <div><label>Name shown in History now</label><select class="merge-select" id="undoFrom"></select></div>
           <div><label>Real player (rename back to)</label><select class="merge-select" id="undoTo"></select></div>
@@ -382,6 +383,17 @@
         </div>
         <div id="undoResult" style="margin-top:0.75rem"></div>
         <div class="admin-msg" id="undoMsg"></div>
+      </div>
+      <div class="admin-section">
+        <div class="admin-section-title">🔀 Merge Duplicate Players</div>
+        <p style="font-size:13px;color:var(--muted);margin-bottom:1rem">Select the incorrect duplicate and the correct name to merge into.</p>
+        <div class="merge-form">
+          <div><label>Duplicate / Wrong Name</label><select class="merge-select" id="mergeFrom"></select></div>
+          <div><label>Correct Name (merge into)</label><select class="merge-select" id="mergeTo"></select></div>
+          <button class="admin-btn" onclick="doMerge()" style="margin-bottom:0">Merge</button>
+        </div>
+        <label style="display:flex;align-items:center;gap:8px;margin-top:10px;font-size:13px;color:var(--muted);cursor:pointer"><input type="checkbox" id="mergeRemember" checked> Also merge this name automatically in future series</label>
+        <div class="admin-msg" id="mergeMsg"></div>
       </div>
     </div>
   </div>
@@ -1230,6 +1242,37 @@ function renderRemoveSeriesList(){
   }).join('');
 }
 
+async function loadAliases(){
+  const el=document.getElementById('aliasList');if(!el)return;
+  try{
+    const r=await fetch(WORKER_URL+'/aliases');const d=await r.json();renderAliases(d.aliases||[]);
+  }catch(e){el.innerHTML='<div style="font-size:13px;color:var(--red)">Could not load rules.</div>';}
+}
+function renderAliases(list){
+  const el=document.getElementById('aliasList');
+  if(!list.length){el.innerHTML='<div style="font-size:13px;color:var(--muted)">No rules yet. They are added when you merge players.</div>';return;}
+  el.innerHTML=list.map(a=>`<div class="admin-player-row"><div class="admin-player-info"><div class="admin-player-name">${a.from} <span style="color:var(--muted);font-weight:400;">→</span> ${a.to}</div></div><div class="admin-action-btns"><button class="admin-delete-btn" data-from="${String(a.from).replace(/"/g,'&quot;')}" onclick="removeAlias(this.dataset.from)">Remove</button></div></div>`).join('');
+}
+async function addAlias(){
+  const msgEl=document.getElementById('aliasMsg');msgEl.className='admin-msg';msgEl.style.display='none';
+  const from=document.getElementById('aliasFrom').value.trim(),to=document.getElementById('aliasTo').value.trim();
+  if(!from||!to){msgEl.textContent='Type both tags.';msgEl.className='admin-msg error';return;}
+  try{
+    const r=await fetch(WORKER_URL+'/aliases/add',{method:'POST',headers:{'Content-Type':'application/json','X-Admin-Token':adminToken},body:JSON.stringify({from,to})});
+    const d=await r.json();if(d.error)throw new Error(d.error);
+    renderAliases(d.aliases||[]);document.getElementById('aliasFrom').value='';document.getElementById('aliasTo').value='';
+    msgEl.textContent=`✓ New series will switch "${from}" to "${to}".`;msgEl.className='admin-msg success';
+  }catch(e){msgEl.textContent='Error: '+e.message;msgEl.className='admin-msg error';}
+}
+async function removeAlias(from){
+  const msgEl=document.getElementById('aliasMsg');msgEl.className='admin-msg';msgEl.style.display='none';
+  if(!confirm(`Remove the rule for "${from}"? New series will keep that tag as it is.`))return;
+  try{
+    const r=await fetch(WORKER_URL+'/aliases/remove',{method:'POST',headers:{'Content-Type':'application/json','X-Admin-Token':adminToken},body:JSON.stringify({from})});
+    const d=await r.json();if(d.error)throw new Error(d.error);renderAliases(d.aliases||[]);
+    msgEl.textContent='✓ Rule removed.';msgEl.className='admin-msg success';
+  }catch(e){msgEl.textContent='Error: '+e.message;msgEl.className='admin-msg error';}
+}
 let _splitFrom='',_splitTo='';
 async function findSplit(){
   const from=document.getElementById('undoFrom').value,to=document.getElementById('undoTo').value;
@@ -1244,8 +1287,11 @@ async function findSplit(){
     const t=r.target;
     let note='';
     if(!t)note=`<div style="font-size:13px;color:var(--red);margin-bottom:6px">"${to}" has no leaderboard entry in ${currentMode}, so nothing could be matched automatically. Tick the series by hand.</div>`;
-    else if(r.suggested.length)note=`<div style="font-size:13px;color:var(--green,#4ade80);margin-bottom:6px">✓ Found the exact set: ${r.suggested.length} series whose kills, deaths and assists add up to ${t.displayName}'s totals (${t.seriesPlayed} series · ${t.kills}K · ${t.deaths}D · ${t.assists}A). They are pre-ticked — check them, then rename.</div>`;
-    else note=`<div style="font-size:13px;color:var(--gold,#f59e0b);margin-bottom:6px">${r.matches>1?'More than one combination fits, so nothing is pre-ticked.':'No exact match found (maybe a series was edited or removed).'} ${t.displayName} should have ${t.seriesPlayed} series · ${t.kills}K · ${t.deaths}D · ${t.assists}A. Tick the right ones by hand.</div>`;
+    const al=r.already&&r.already.n?` ${r.already.n} of ${t.displayName}'s series already show the right name (${r.already.kills}K · ${r.already.deaths}D · ${r.already.assists}A), so the rest should be ${r.need.n} series · ${r.need.kills}K · ${r.need.deaths}D · ${r.need.assists}A.`:'';
+    if(!t){}
+    else if(r.need&&r.need.n<1)note=`<div style="font-size:13px;color:var(--green,#4ade80);margin-bottom:6px">✓ All of ${t.displayName}'s series already show the right name — nothing to rename.</div>`;
+    else if(r.suggested.length)note=`<div style="font-size:13px;color:var(--green,#4ade80);margin-bottom:6px">✓ Found the exact set: ${r.suggested.length} series whose kills, deaths and assists add up to ${t.displayName}'s totals (${t.seriesPlayed} series · ${t.kills}K · ${t.deaths}D · ${t.assists}A). They are pre-ticked — check them, then rename.${al}</div>`;
+    else note=`<div style="font-size:13px;color:var(--gold,#f59e0b);margin-bottom:6px">${r.matches>1?'More than one combination fits, so nothing is pre-ticked.':'No exact match found (maybe a series was edited or removed).'} ${t.displayName} should have ${t.seriesPlayed} series · ${t.kills}K · ${t.deaths}D · ${t.assists}A. Tick the right ones by hand.${al}</div>`;
     const sug=new Set(r.suggested);
     resEl.innerHTML=note+r.candidates.map(c=>{const ck=c.key.replace(/"/g,'&quot;');const dis=c.both?' disabled':'';return `<label class="admin-player-row" style="cursor:pointer;${c.removed?'opacity:0.55':''}"><input type="checkbox" class="undoChk" value="${ck}" ${sug.has(c.key)?'checked':''}${dis} style="margin-right:10px"><div class="admin-player-info"><div class="admin-player-name">${(c.squad1||[]).join(', ')} <span style="color:var(--muted);font-weight:400;">vs</span> ${(c.squad2||[]).join(', ')}</div><div class="admin-player-key">${c.squad1Wins??'?'}-${c.squad2Wins??'?'} &middot; ${fmtDateTime(c.playedAt)} &middot; ${c.kills===null?'stats not found':`"${from}": ${c.kills}K ${c.deaths}D ${c.assists}A`}${c.removed?' &middot; removed from leaderboard':''}${c.both?' &middot; both names in this series (skipped)':''}</div></div></label>`;}).join('')+`<button class="admin-btn" onclick="applySplit()" style="margin-top:10px">Rename ticked series back to "${to}"</button>`;
   }catch(e){resEl.innerHTML='';msgEl.textContent='Error: '+e.message;msgEl.className='admin-msg error';}
@@ -1447,6 +1493,7 @@ async function doRestore(key,label){
 
 function populateAdminPanel(raw){
   const entries=Object.entries(raw).sort((a,b)=>a[1].displayName.localeCompare(b[1].displayName));
+  loadAliases();
   const fromSel=document.getElementById('mergeFrom'),toSel=document.getElementById('mergeTo');
   [document.getElementById('undoFrom'),document.getElementById('undoTo')].forEach(sel=>{if(sel)sel.innerHTML=entries.map(([key,p])=>`<option value="${p.displayName}">${p.displayName}</option>`).join('');});
   [fromSel,toSel].forEach(sel=>{sel.innerHTML=entries.map(([key,p])=>`<option value="${key}">${p.displayName} (${key})</option>`).join('');});
@@ -1521,9 +1568,9 @@ async function doMerge(){
   const fromKey=document.getElementById('mergeFrom').value,toKey=document.getElementById('mergeTo').value;const msgEl=document.getElementById('mergeMsg');msgEl.className='admin-msg';msgEl.style.display='none';
   if(fromKey===toKey){msgEl.textContent='Cannot merge a player into themselves.';msgEl.className='admin-msg error';return;}
   const fromName=document.getElementById('mergeFrom').options[document.getElementById('mergeFrom').selectedIndex].text;const toName=document.getElementById('mergeTo').options[document.getElementById('mergeTo').selectedIndex].text;
-  if(!confirm(`Merge "${fromName}" INTO "${toName}"?\n\nCannot be undone.`))return;
+  if(!confirm(`Merge "${fromName}" INTO "${toName}"?\n\n`+(document.getElementById('mergeRemember').checked?`From now on, "${fromName}" in new series will be switched to "${toName}" automatically.\n\n`:'')+`To undo it, restore the backup taken just before.`))return;
   try{
-    const resp=await fetch(WORKER_URL+'/leaderboard/merge',{method:'POST',headers:{'Content-Type':'application/json','X-Admin-Token':adminToken},body:JSON.stringify({fromKey,toKey,mode:currentMode})});
+    const resp=await fetch(WORKER_URL+'/leaderboard/merge',{method:'POST',headers:{'Content-Type':'application/json','X-Admin-Token':adminToken},body:JSON.stringify({fromKey,toKey,mode:currentMode,remember:document.getElementById('mergeRemember').checked})});
     const result=await resp.json();if(result.error)throw new Error(result.error);
     const hr=result.history;
     msgEl.textContent='✓ Merged'+(hr?` — also relabelled ${hr.historyEntriesRenamed} History entries so streaks and records follow${hr.skippedConflicts?` (${hr.skippedConflicts} skipped: both tags in one series)`:''}.`:'.')+(result.historyError?` History relabel failed (${result.historyError}) — run "Rename in History" below to finish.`:'')+' Refreshing...';msgEl.className='admin-msg success';setTimeout(()=>load(),2500);
