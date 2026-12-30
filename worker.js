@@ -191,6 +191,91 @@ async function relabelPlayerInHistory(env, ctx, mode, oldName, newName) {
   return out;
 }
 
+
+// Renames one player inside one series: its History entry and its saved report. Name-only.
+async function renamePlayerInOneSeries(env, historyKey, oldName, newName) {
+  const newClean = String(newName || '').trim();
+  if (!historyKey || !oldName || !newClean) throw new Error('historyKey, oldName and newName required');
+  if (!String(historyKey).startsWith('history:')) throw new Error('Invalid history key');
+  const histRaw = await env.REPORTS.get(historyKey);
+  if (!histRaw) throw new Error('History entry not found');
+  const entry = JSON.parse(histRaw);
+  const oldKey = normalizeName(oldName), newKey = normalizeName(newClean);
+  const names = [...(entry.squad1 || []), ...(entry.squad2 || [])];
+  if (!names.some(n => normalizeName(n) === oldKey)) throw new Error(`"${oldName}" is not in this series`);
+  if (oldKey !== newKey && names.some(n => normalizeName(n) === newKey)) throw new Error(`"${newClean}" is already in this series`);
+  entry.squad1 = (entry.squad1 || []).map(n => normalizeName(n) === oldKey ? newClean : n);
+  entry.squad2 = (entry.squad2 || []).map(n => normalizeName(n) === oldKey ? newClean : n);
+  await putHistory(env, historyKey, entry);
+  let reportUpdated = false;
+  const reportRaw = entry.reportId ? await env.REPORTS.get(entry.reportId) : null;
+  if (reportRaw) {
+    try {
+      const games = JSON.parse(reportRaw);
+      if (Array.isArray(games)) {
+        let changed = false;
+        games.forEach(g => ['redTeam', 'blueTeam'].forEach(tk => (g[tk] || []).forEach(p => {
+          if (p.name && normalizeName(p.name) === oldKey) { p.name = newClean; changed = true; }
+        })));
+        if (changed) { await env.REPORTS.put(entry.reportId, JSON.stringify(games), { expirationTtl: 60 * 60 * 24 * 365 * 2 }); reportUpdated = true; }
+      }
+    } catch (e) { /* report unreadable: History was still fixed */ }
+  }
+  return { reportUpdated };
+}
+
+// Finds which series listed under `fromName` really belong to the player who was merged away
+// (`toName`): after a merge was undone from a backup, History still says `fromName` in all of
+// that player's old series. The restored leaderboard entry for `toName` has their exact totals,
+// so we look for the set of series whose per-player stats add up to those totals.
+async function findSplitCandidates(env, ctx, mode, fromName, toName) {
+  const fromKey = normalizeName(fromName), toKey = normalizeName(toName);
+  const lbRaw = await env.REPORTS.get(lbKey(mode));
+  const lb = lbRaw ? JSON.parse(lbRaw) : {};
+  const target = Object.values(lb).find(p => p && normalizeName(p.displayName || '') === toKey) || lb[toKey] || null;
+  const { list, raws } = await loadHistory(env, ctx);
+  const cands = [];
+  for (let i = 0; i < list.length; i++) {
+    if (!raws[i]) continue;
+    let e; try { e = JSON.parse(raws[i]); } catch (x) { continue; }
+    if ((e.mode || '4v4') !== mode) continue;
+    const names = [...(e.squad1 || []), ...(e.squad2 || [])];
+    if (!names.some(n => normalizeName(n) === fromKey)) continue;
+    const c = { key: list[i].name, playedAt: e.playedAt, squad1: e.squad1 || [], squad2: e.squad2 || [], squad1Wins: e.squad1Wins, squad2Wins: e.squad2Wins, removed: !!e.removedFromLeaderboard, both: names.some(n => normalizeName(n) === toKey), kills: null, deaths: null, assists: null };
+    const rr = e.reportId ? await env.REPORTS.get(e.reportId) : null;
+    if (rr) {
+      try {
+        const games = JSON.parse(rr); let k = 0, d = 0, a = 0, found = false;
+        (games || []).forEach(g => ['redTeam', 'blueTeam'].forEach(tk => (g[tk] || []).forEach(p => {
+          if (p.name && normalizeName(p.name) === fromKey) { k += p.kills || 0; d += p.deaths || 0; a += p.assists || 0; found = true; }
+        })));
+        if (found) { c.kills = k; c.deaths = d; c.assists = a; }
+      } catch (x) { /* unreadable report */ }
+    }
+    cands.push(c);
+  }
+  cands.sort((x, y) => String(y.playedAt).localeCompare(String(x.playedAt)));
+  const out = { target: target ? { displayName: target.displayName, seriesPlayed: target.seriesPlayed, kills: target.kills, deaths: target.deaths, assists: target.assists } : null, candidates: cands, suggested: [], matches: 0 };
+  if (!target) return out;
+  const pool = cands.filter(c => !c.removed && !c.both && c.kills !== null);
+  if (pool.length > 24 || target.seriesPlayed > pool.length) return out;
+  // exact subset search: right number of series and exactly matching kills, deaths and assists
+  let matches = 0, first = null;
+  const pick = [];
+  const dfs = (i, n, k, d, a) => {
+    if (matches > 50) return;
+    if (n === target.seriesPlayed) { if (k === target.kills && d === target.deaths && a === target.assists) { matches++; if (!first) first = pick.slice(); } return; }
+    if (i >= pool.length || pool.length - i < target.seriesPlayed - n) return;
+    if (k > target.kills || d > target.deaths || a > target.assists) return;
+    pick.push(pool[i].key); dfs(i + 1, n + 1, k + pool[i].kills, d + pool[i].deaths, a + pool[i].assists); pick.pop();
+    dfs(i + 1, n, k, d, a);
+  };
+  dfs(0, 0, 0, 0, 0);
+  out.matches = matches;
+  if (matches === 1) out.suggested = first;
+  return out;
+}
+
 function randomId(len = 6) {
   const chars = 'abcdefghjkmnpqrstuvwxyz23456789';
   let id = '';
@@ -1113,7 +1198,7 @@ function dcQueueMessage(q) {
       title: q.current ? '⏳ In For Next Series' : '🔒 Lock in H3 — 4v4 Check-In',
       description: (lines.join('\n') || '*Nobody is checked in yet — hit **Join**!*').slice(0, 3800),
       color: 0x5ee1ff,
-      footer: { text: `${q.queue.length}/${QUEUE_SIZE} checked in · squads are generated at ${QUEUE_SIZE} · build r8` },
+      footer: { text: `${q.queue.length}/${QUEUE_SIZE} checked in · squads are generated at ${QUEUE_SIZE} · build r10` },
     }],
     components: [dcRow([
       dcBtn('Join', 'q:join', 3), dcBtn('Leave', 'q:leave', 4),
@@ -2182,6 +2267,48 @@ export default {
           status: 'done', mode: resolvedMode, processed,
           skippedNoReport, skippedOtherMode, skippedBadData, skippedRemoved
         }, 200, origin);
+      } catch (err) {
+        return jsonResponse({ error: err.message }, 500, origin);
+      }
+    }
+
+    // ── POST /history/rename-in-series ───────────────────────────────────
+    // Fixes a wrong name inside ONE series only (its History entry and saved report).
+    // Name-only: never touches leaderboard totals and never touches any other series.
+    if (request.method === 'POST' && url.pathname === '/history/rename-in-series') {
+      if (!await validateAdminToken(request, env)) return jsonResponse({ error: 'Unauthorized' }, 401, origin);
+      try {
+        const { historyKey, oldName, newName } = await request.json();
+        const r = await renamePlayerInOneSeries(env, historyKey, oldName, newName);
+        return jsonResponse({ status: 'renamed', reportUpdated: r.reportUpdated }, 200, origin);
+      } catch (err) {
+        return jsonResponse({ error: err.message }, 500, origin);
+      }
+    }
+    // ── POST /history/split-candidates ───────────────────────────────────
+    if (request.method === 'POST' && url.pathname === '/history/split-candidates') {
+      if (!await validateAdminToken(request, env)) return jsonResponse({ error: 'Unauthorized' }, 401, origin);
+      try {
+        const { mode, fromName, toName } = await request.json();
+        if (!fromName || !toName) throw new Error('fromName and toName required');
+        const m = mode === '2v2' ? '2v2' : mode === '1v1' ? '1v1' : '4v4';
+        return jsonResponse(await findSplitCandidates(env, ctx, m, fromName, toName), 200, origin);
+      } catch (err) {
+        return jsonResponse({ error: err.message }, 500, origin);
+      }
+    }
+    // ── POST /history/rename-many ────────────────────────────────────────
+    if (request.method === 'POST' && url.pathname === '/history/rename-many') {
+      if (!await validateAdminToken(request, env)) return jsonResponse({ error: 'Unauthorized' }, 401, origin);
+      try {
+        const { historyKeys, oldName, newName } = await request.json();
+        if (!Array.isArray(historyKeys) || !historyKeys.length) throw new Error('historyKeys required');
+        let renamed = 0, reports = 0; const failed = [];
+        for (const k of historyKeys.slice(0, 200)) {
+          try { const r = await renamePlayerInOneSeries(env, k, oldName, newName); renamed++; if (r.reportUpdated) reports++; }
+          catch (e) { failed.push({ key: k, error: e.message }); }
+        }
+        return jsonResponse({ status: 'done', renamed, reports, failed }, 200, origin);
       } catch (err) {
         return jsonResponse({ error: err.message }, 500, origin);
       }

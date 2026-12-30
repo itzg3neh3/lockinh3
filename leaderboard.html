@@ -372,6 +372,17 @@
         </div>
         <div class="admin-msg" id="mergeMsg"></div>
       </div>
+      <div class="admin-section">
+        <div class="admin-section-title">↩️ Undo a Merge in History</div>
+        <p style="font-size:13px;color:var(--muted);margin-bottom:1rem">Use this after you restored a backup to undo a wrong merge. The backup fixes the leaderboard totals, but the merged player's old series still show the other name in History. Pick the name those series show now, and the real player they belong to. It finds the series whose stats add up to that player's totals and renames them back.</p>
+        <div class="merge-form">
+          <div><label>Name shown in History now</label><select class="merge-select" id="undoFrom"></select></div>
+          <div><label>Real player (rename back to)</label><select class="merge-select" id="undoTo"></select></div>
+          <button class="admin-btn" onclick="findSplit()" style="margin-bottom:0">Find series</button>
+        </div>
+        <div id="undoResult" style="margin-top:0.75rem"></div>
+        <div class="admin-msg" id="undoMsg"></div>
+      </div>
     </div>
   </div>
 </div>
@@ -1212,10 +1223,67 @@ function renderRemoveSeriesList(){
       </div>
       <div class="admin-action-btns">
         <a class="admin-btn" href="${e.reportUrl||('index.html?r='+encodeURIComponent(e.reportId))}" target="_blank" rel="noopener" style="margin-bottom:0;padding:6px 12px;font-size:11px;text-decoration:none;display:inline-block">View</a>
+        <button class="admin-btn" onclick="renameInSeries('${safeKey}')" style="margin-bottom:0;padding:6px 12px;font-size:11px;background:none;border:1px solid var(--gold);color:var(--gold)">Fix name</button>
         ${removed?'<span class="removed-badge">Removed</span>':`<button class="admin-delete-btn" onclick="removeSeries('${safeKey}')">Remove</button>`}
       </div>
     </div>`;
   }).join('');
+}
+
+let _splitFrom='',_splitTo='';
+async function findSplit(){
+  const from=document.getElementById('undoFrom').value,to=document.getElementById('undoTo').value;
+  const msgEl=document.getElementById('undoMsg'),resEl=document.getElementById('undoResult');msgEl.className='admin-msg';msgEl.style.display='none';
+  if(!from||!to||from===to){msgEl.textContent='Pick two different players.';msgEl.className='admin-msg error';return;}
+  resEl.innerHTML='<div style="font-size:13px;color:var(--muted)">Searching History...</div>';
+  try{
+    const resp=await fetch(WORKER_URL+'/history/split-candidates',{method:'POST',headers:{'Content-Type':'application/json','X-Admin-Token':adminToken},body:JSON.stringify({mode:currentMode,fromName:from,toName:to})});
+    const r=await resp.json();if(r.error)throw new Error(r.error);
+    _splitFrom=from;_splitTo=to;
+    if(!r.candidates.length){resEl.innerHTML=`<div style="font-size:13px;color:var(--muted)">No ${currentMode} series list "${from}".</div>`;return;}
+    const t=r.target;
+    let note='';
+    if(!t)note=`<div style="font-size:13px;color:var(--red);margin-bottom:6px">"${to}" has no leaderboard entry in ${currentMode}, so nothing could be matched automatically. Tick the series by hand.</div>`;
+    else if(r.suggested.length)note=`<div style="font-size:13px;color:var(--green,#4ade80);margin-bottom:6px">✓ Found the exact set: ${r.suggested.length} series whose kills, deaths and assists add up to ${t.displayName}'s totals (${t.seriesPlayed} series · ${t.kills}K · ${t.deaths}D · ${t.assists}A). They are pre-ticked — check them, then rename.</div>`;
+    else note=`<div style="font-size:13px;color:var(--gold,#f59e0b);margin-bottom:6px">${r.matches>1?'More than one combination fits, so nothing is pre-ticked.':'No exact match found (maybe a series was edited or removed).'} ${t.displayName} should have ${t.seriesPlayed} series · ${t.kills}K · ${t.deaths}D · ${t.assists}A. Tick the right ones by hand.</div>`;
+    const sug=new Set(r.suggested);
+    resEl.innerHTML=note+r.candidates.map(c=>{const ck=c.key.replace(/"/g,'&quot;');const dis=c.both?' disabled':'';return `<label class="admin-player-row" style="cursor:pointer;${c.removed?'opacity:0.55':''}"><input type="checkbox" class="undoChk" value="${ck}" ${sug.has(c.key)?'checked':''}${dis} style="margin-right:10px"><div class="admin-player-info"><div class="admin-player-name">${(c.squad1||[]).join(', ')} <span style="color:var(--muted);font-weight:400;">vs</span> ${(c.squad2||[]).join(', ')}</div><div class="admin-player-key">${c.squad1Wins??'?'}-${c.squad2Wins??'?'} &middot; ${fmtDateTime(c.playedAt)} &middot; ${c.kills===null?'stats not found':`"${from}": ${c.kills}K ${c.deaths}D ${c.assists}A`}${c.removed?' &middot; removed from leaderboard':''}${c.both?' &middot; both names in this series (skipped)':''}</div></div></label>`;}).join('')+`<button class="admin-btn" onclick="applySplit()" style="margin-top:10px">Rename ticked series back to "${to}"</button>`;
+  }catch(e){resEl.innerHTML='';msgEl.textContent='Error: '+e.message;msgEl.className='admin-msg error';}
+}
+async function applySplit(){
+  const msgEl=document.getElementById('undoMsg');msgEl.className='admin-msg';msgEl.style.display='none';
+  const keys=[...document.querySelectorAll('.undoChk:checked')].map(x=>x.value);
+  if(!keys.length){msgEl.textContent='Tick at least one series.';msgEl.className='admin-msg error';return;}
+  if(!confirm(`Rename "${_splitFrom}" to "${_splitTo}" in ${keys.length} series?\n\nThis only changes names in History and the saved reports. It does not change leaderboard totals.`))return;
+  try{
+    const resp=await fetch(WORKER_URL+'/history/rename-many',{method:'POST',headers:{'Content-Type':'application/json','X-Admin-Token':adminToken},body:JSON.stringify({historyKeys:keys,oldName:_splitFrom,newName:_splitTo})});
+    const r=await resp.json();if(r.error)throw new Error(r.error);
+    msgEl.textContent=`✓ Renamed in ${r.renamed} series (${r.reports} saved reports updated).`+(r.failed.length?` ${r.failed.length} failed: ${r.failed.map(f=>f.error).join('; ')}`:'');msgEl.className='admin-msg '+(r.failed.length?'error':'success');
+    document.getElementById('undoResult').innerHTML='';
+    historyLoaded=false;fetch(WORKER_URL+'/history').then(x=>x.json()).then(d=>{historyEntries=d.entries||historyEntries;historyLoaded=true;renderRemoveSeriesList();}).catch(()=>{historyLoaded=true;});
+  }catch(e){msgEl.textContent='Error: '+e.message;msgEl.className='admin-msg error';}
+}
+
+async function renameInSeries(historyKey){
+  const msgEl=document.getElementById('removeSeriesMsg');msgEl.className='admin-msg';msgEl.style.display='none';
+  const entry=historyEntries.find(e=>('history:'+e.playedAt+':'+e.reportId)===historyKey);
+  if(!entry)return;
+  const names=(entry.squad1||[]).concat(entry.squad2||[]);
+  const oldName=prompt('Fix a name in THIS series only.\n\nPlayers in this series:\n'+names.join(', ')+'\n\nType the name that is wrong:');
+  if(!oldName)return;
+  const match=names.find(n=>(n||'').toLowerCase()===oldName.trim().toLowerCase());
+  if(!match){msgEl.textContent=`"${oldName}" is not in this series.`;msgEl.className='admin-msg error';return;}
+  const newName=prompt(`What should "${match}" be in this series?`);
+  if(!newName||!newName.trim())return;
+  if(!confirm(`Rename "${match}" to "${newName.trim()}" in this one series only?\n\nThis only changes the name in History and the saved report. It does not change leaderboard totals or any other series.`))return;
+  try{
+    const resp=await fetch(WORKER_URL+'/history/rename-in-series',{method:'POST',headers:{'Content-Type':'application/json','X-Admin-Token':adminToken},body:JSON.stringify({historyKey,oldName:match,newName:newName.trim()})});
+    const result=await resp.json();if(result.error)throw new Error(result.error);
+    const rn=n=>(n||'').toLowerCase()===match.toLowerCase()?newName.trim():n;
+    entry.squad1=(entry.squad1||[]).map(rn);entry.squad2=(entry.squad2||[]).map(rn);
+    msgEl.textContent=`✓ Renamed "${match}" to "${newName.trim()}" in this series.`+(result.reportUpdated?'':' (Saved report not updated.)');msgEl.className='admin-msg success';
+    renderRemoveSeriesList();
+  }catch(e){msgEl.textContent=`Error: ${e.message}`;msgEl.className='admin-msg error';}
 }
 
 async function removeSeries(historyKey){
@@ -1380,6 +1448,7 @@ async function doRestore(key,label){
 function populateAdminPanel(raw){
   const entries=Object.entries(raw).sort((a,b)=>a[1].displayName.localeCompare(b[1].displayName));
   const fromSel=document.getElementById('mergeFrom'),toSel=document.getElementById('mergeTo');
+  [document.getElementById('undoFrom'),document.getElementById('undoTo')].forEach(sel=>{if(sel)sel.innerHTML=entries.map(([key,p])=>`<option value="${p.displayName}">${p.displayName}</option>`).join('');});
   [fromSel,toSel].forEach(sel=>{sel.innerHTML=entries.map(([key,p])=>`<option value="${key}">${p.displayName} (${key})</option>`).join('');});
   const listEl=document.getElementById('adminPlayerList');
   const is1v1=currentMode==='1v1';
