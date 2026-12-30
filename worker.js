@@ -976,7 +976,9 @@ async function rescoreQueueCurrent(env, q) {
   const byName = {}; players.forEach(p => { byName[p.name] = p; });
   const t1 = q.current.squad1.map(n => byName[n]), t2 = q.current.squad2.map(n => byName[n]);
   const s1 = t1.reduce((s, p) => s + p.score, 0), s2 = t2.reduce((s, p) => s + p.score, 0);
+  const prev = q.current;
   sqApplyToCurrent(q, { team1: t1, team2: t2, s1, s2, gap: Math.abs(s1 - s2) }, players, q.current.id);
+  ['approved', 'approvedAt', 'maps'].forEach(k => { if (prev[k] !== undefined) q.current[k] = prev[k]; });
 }
 
 // Posts the freshly generated squads to Discord through the webhook stored in the
@@ -1245,7 +1247,7 @@ function dcQueueMessage(q) {
       title: q.current ? '⏳ In For Next Series' : '🔒 Lock in H3 — 4v4 Check-In',
       description: (lines.join('\n') || '*Nobody is checked in yet — hit **Join**!*').slice(0, 3800),
       color: 0x5ee1ff,
-      footer: { text: `${q.queue.length}/${QUEUE_SIZE} checked in · squads are generated at ${QUEUE_SIZE} · build r12` },
+      footer: { text: `${q.queue.length}/${QUEUE_SIZE} checked in · squads are generated at ${QUEUE_SIZE} · build r13` },
     }],
     components: [dcRow([
       dcBtn('Join', 'q:join', 3), dcBtn('Leave', 'q:leave', 4),
@@ -1276,7 +1278,7 @@ function dcSquadsMessage(q) {
   const status = c.approved ? '✅ **Approved**' : '⚠️ **Not approved yet** — swap players if needed, then hit **Approve**.';
   const mapsSelect = { type: 3, custom_id: 's:maps', placeholder: c.maps ? '🗺️ Reroll maps…' : '🗺️ Generate maps…', options: MG_BO_OPTIONS.map(n => ({ label: `Best of ${n}`, value: String(n) })) };
   const buttons = c.approved
-    ? [dcBtn('End series · new check-in', 's:finish', 4)]
+    ? [dcBtn('Trade players', 's:swap', 2), dcBtn('End series · new check-in', 's:finish', 4)]
     : [dcBtn('Swap players', 's:swap', 2), dcBtn('Vote out', 's:vote', 2, q.queue.length ? {} : { disabled: true }), dcBtn('✅ Approve squads', 's:approve', 3), dcBtn('End series', 's:finish', 4)];
   return {
     allowed_mentions: { parse: [] },
@@ -1511,13 +1513,15 @@ async function handleQueueRoute({ request, url, env, ctx, origin, store, isAdmin
       try {
         const { a, b } = await request.json();
         const q = await loadQueue(env, store);
-        // Until the squads are approved anyone can fix them (squad <-> squad or squad <-> queue). After that, admin only.
-        const open = !!(q.current && !q.current.approved);
-        if (!isAdmin && !open) return jsonResponse({ error: q.current ? 'Squads are already approved — ask an admin to change them' : 'Unauthorized' }, 401, origin);
+        // Anyone can swap while there are squads. Before approval: squad <-> squad or squad <-> queue.
+        // After approval: players can still trade between the two squads; only an admin can pull someone from the queue in.
+        if (!isAdmin && !q.current) return jsonResponse({ error: 'Unauthorized' }, 401, origin);
+        const approvedNow = !!(q.current && q.current.approved);
         const pa = locateQueuePlayer(q, a), pb = locateQueuePlayer(q, b);
         if (!pa || !pb) throw new Error('One of those players is no longer in the queue or squads');
         if (pa.where === pb.where && pa.i === pb.i) throw new Error('Pick two different players');
         if (!isAdmin && pa.where === 'q' && pb.where === 'q') throw new Error('Pick at least one player from the squads');
+        if (!isAdmin && approvedNow && (pa.where === 'q' || pb.where === 'q')) throw new Error('The squads are approved — you can trade players between the two squads. Ask an admin to bring someone in from the queue.');
         const get = p => p.where === 's1' ? q.current.squad1[p.i] : p.where === 's2' ? q.current.squad2[p.i] : q.queue[p.i];
         const set = (p, v) => { if (p.where === 's1') q.current.squad1[p.i] = v; else if (p.where === 's2') q.current.squad2[p.i] = v; else q.queue[p.i] = v; };
         const va = get(pa), vb = get(pb);
@@ -1528,7 +1532,16 @@ async function handleQueueRoute({ request, url, env, ctx, origin, store, isAdmin
         set(pb, toSlot(pb, asName(va), vb));
         if (q.current) await rescoreQueueCurrent(env, q);
         await saveQueue(env, q, store);
-        return jsonResponse({ ok: true, ...publicQueue(q) }, 200, origin);
+        // after approval, tell the channel (bot) or re-post the squads (webhook)
+        let postApproval = null;
+        if (approvedNow && !(pa.where !== 'q' && pb.where !== 'q' && pa.where === pb.where)) {
+          const nA = asName(va), nB = asName(vb);
+          postApproval = (pa.where === 'q' || pb.where === 'q')
+            ? { queue: true, in: pa.where === 'q' ? nA : nB, out: pa.where === 'q' ? nB : nA }
+            : { queue: false, a: nA, b: nB };
+          if (!ctx.botActive) ctx.waitUntil(postSquadsToDiscord(env, q));
+        }
+        return jsonResponse({ ok: true, postApproval, ...publicQueue(q) }, 200, origin);
       } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
     }
   return null;
@@ -1565,6 +1578,7 @@ export class QueueRoom {
     if (res && request.method === 'POST' && res.ok && botActive) {
       this._scheduleSync();
       if (url.pathname === '/queue/vote') { try { const j = await res.clone().json(); await this._announceVote(j); } catch (e) { /* ignore */ } }
+      if (url.pathname === '/queue/swap') { try { const j = await res.clone().json(); if (j && j.postApproval) await this._announceTrade(j.postApproval); } catch (e) { /* ignore */ } }
     }
     return res || jsonResponse({ error: 'Not found' }, 404, origin);
   }
@@ -1783,20 +1797,21 @@ export class QueueRoom {
       }
       if (id === 's:swap') {
         const q = await loadQueue(this.env, this.store);
-        if (!q.current || q.current.approved) return dcJson(dcEphemeral(q.current ? 'Squads are already approved.' : 'There are no squads to swap.'));
-        const all = [...q.current.squad1.map(n => [n, 'Squad 1']), ...q.current.squad2.map(n => [n, 'Squad 2']), ...q.queue.map(p => [p.name, 'Next series'])].slice(0, 25);
-        return dcJson(dcEphemeral('Swap — pick the first player:', [dcRow([{ type: 3, custom_id: 's:swapA', placeholder: 'First player…', options: all.map(([n, w2]) => ({ label: n.slice(0, 100), value: n.slice(0, 100), description: w2 })) }])]));
+        if (!q.current) return dcJson(dcEphemeral('There are no squads to swap.'));
+        const all = [...q.current.squad1.map(n => [n, 'Squad 1']), ...q.current.squad2.map(n => [n, 'Squad 2']), ...(q.current.approved ? [] : q.queue.map(p => [p.name, 'Next series']))].slice(0, 25);
+        return dcJson(dcEphemeral(q.current.approved ? 'Trade — pick the first player:' : 'Swap — pick the first player:', [dcRow([{ type: 3, custom_id: 's:swapA', placeholder: 'First player…', options: all.map(([n, w2]) => ({ label: n.slice(0, 100), value: n.slice(0, 100), description: w2 })) }])]));
       }
       if (id === 's:swapA') {
         const a = values[0];
         const q = await loadQueue(this.env, this.store);
-        if (!q.current || q.current.approved) return dcJson({ type: 7, data: { content: 'Squads changed — start the swap again.', components: [] } });
-        const all = [...q.current.squad1.map(n => [n, 'Squad 1']), ...q.current.squad2.map(n => [n, 'Squad 2']), ...q.queue.map(p => [p.name, 'Next series'])].filter(([n]) => n !== a).slice(0, 25);
+        if (!q.current) return dcJson({ type: 7, data: { content: 'Squads changed — start the swap again.', components: [] } });
+        const all = [...q.current.squad1.map(n => [n, 'Squad 1']), ...q.current.squad2.map(n => [n, 'Squad 2']), ...(q.current.approved ? [] : q.queue.map(p => [p.name, 'Next series']))].filter(([n]) => n !== a).slice(0, 25);
         return dcJson({ type: 7, data: { content: `Swap **${discordEscape(a)}** with…`, components: [dcRow([{ type: 3, custom_id: ('s:swapB:' + a).slice(0, 100), placeholder: 'Second player…', options: all.map(([n, w2]) => ({ label: n.slice(0, 100), value: n.slice(0, 100), description: w2 })) }])] } });
       }
       if (id.startsWith('s:swapB:')) {
         const a = id.slice('s:swapB:'.length), b = values[0];
         const r = await this._route('/queue/swap', { a, b });
+        if (r.ok && r.json && r.json.postApproval) await this._announceTrade(r.json.postApproval);
         return dcJson({ type: 7, data: { content: r.ok ? `✅ Swapped **${discordEscape(a)}** ↔ **${discordEscape(b)}**.` : '⚠️ ' + ((r.json && r.json.error) || 'Swap failed.'), components: [] } });
       }
     }
@@ -1830,6 +1845,20 @@ export class QueueRoom {
         allowed_mentions: { users: id ? [id] : [] },
       });
     } catch (e) { console.log('Vote notice failed:', e && e.message); }
+  }
+  // Players traded teams (or an admin swapped someone in) after the squads were approved: tell the channel.
+  async _announceTrade(t) {
+    try {
+      const dc = await this.state.storage.get('dc');
+      if (!dc || !dc.channelId || !t) return;
+      const dcin = (await this.state.storage.get('dcin')) || {};
+      const ids = [];
+      const m = n => { const id = dcin[normalizeName(n)]; if (id) { ids.push(id); return `<@${id}>`; } return `**${discordEscape(n)}**`; };
+      const content = t.queue
+        ? `🔄 **Squads updated after approval:** ${m(t.in)} is in for ${m(t.out)}. See the squads above.`
+        : `🔄 **Squads updated after approval:** ${m(t.a)} ↔ ${m(t.b)} traded teams. See the squads above.`;
+      await dcApi(this.env, 'POST', `/channels/${dc.channelId}/messages`, { content: content.slice(0, 1900), allowed_mentions: { users: [...new Set(ids)] } });
+    } catch (e) { console.log('Trade notice failed:', e && e.message); }
   }
   // Someone corrected their gamertag while checked in: rename their queue entry / draft squad slot (keeps their place).
   async _renameEntry(uid, oldTag, newTag) {

@@ -140,10 +140,11 @@
       </div>
       <div class="msg" id="approveMsg"></div>
     </div>
-    <div id="approvedBox" class="hidden msg ok" style="margin-top:12px;">✓ Squads approved and sent to Discord.</div>
-    <div class="admin-only hidden" style="margin-top:12px;" id="adminSwapBox">
-      <div class="msg" style="margin:0 0 8px;color:var(--muted)">Admin: click two players (in the squads or the queue) to select them, then swap.</div>
-      <button class="btn btn-small btn-primary" id="swapBtn2" onclick="doSwap()" disabled>Swap selected players</button>
+    <div id="approvedBox" class="hidden" style="margin-top:12px;">
+      <div class="msg ok" style="margin:0 0 8px;">✓ Squads approved and sent to Discord.</div>
+      <div class="msg" style="margin:0 0 8px;color:var(--muted)">Teams want to trade? Tap two players, one from each squad, then swap. Discord is updated.</div>
+      <button class="btn btn-small" id="swapBtn3" onclick="doSwap()" disabled>Swap selected players</button>
+      <div class="msg" id="approvedMsg"></div>
     </div>
 
     <div class="maps-box">
@@ -342,6 +343,8 @@ function waitText(t){
 function tickWaits(){document.querySelectorAll('.q-wait').forEach(e=>{e.textContent=waitText(Number(e.dataset.t));});}
 setInterval(tickWaits,1000);
 function swapMode(){return !!(adminToken||(S.current&&!S.current.approved));}
+// squads can be traded at any time while a series is set up (after approval too)
+function squadSwapMode(){return !!(adminToken||S.current);}
 function render(){
   const size=S.size||8;
   const q=S.queue||[];
@@ -393,7 +396,7 @@ function render(){
       const d=document.createElement('div');d.className='squad '+cls;
       const t=document.createElement('div');t.className='squad-title';t.textContent=title;d.appendChild(t);
       names.forEach(n=>{
-        const p=document.createElement('div');p.className='squad-player'+(swapMode()?' pickable':'')+(picked.includes(n)?' picked':'');
+        const p=document.createElement('div');p.className='squad-player'+(squadSwapMode()?' pickable':'')+(picked.includes(n)?' picked':'');
         const nm=document.createElement('span');nm.textContent=n;p.appendChild(nm);
         const m=(cur.meta||{})[n];
         if(m){
@@ -401,7 +404,7 @@ function render(){
           if(m.role&&!m.neutral){const r=document.createElement('span');r.className='tag';r.textContent=m.role;p.appendChild(r);}
           if(m.neutral){const r=document.createElement('span');r.className='tag';r.textContent='New / Neutral';p.appendChild(r);}
         }
-        if(swapMode())p.onclick=()=>pickPlayer(n);
+        if(squadSwapMode())p.onclick=()=>pickPlayer(n);
         // vote a player out of the series (before it's approved): the longest-waiting person in the queue takes the spot
         if(!cur.approved){
           const inSquads=[...cur.squad1,...cur.squad2].some(x=>norm(x)===mine);
@@ -426,7 +429,7 @@ function render(){
   renderMaps();
   // admin visibility
   document.querySelectorAll('.admin-only').forEach(e=>e.classList.toggle('hidden',!(adminToken&&S.current&&S.current.approved)));
-  el('swapBtn').disabled=picked.length!==2;el('swapBtn2').disabled=picked.length!==2;
+  el('swapBtn').disabled=picked.length!==2;if(el('swapBtn2'))el('swapBtn2').disabled=picked.length!==2;if(el('swapBtn3'))el('swapBtn3').disabled=picked.length!==2;
 }
 
 // ── Maps ──
@@ -541,8 +544,8 @@ async function doSwap(){
   if(picked.length!==2)return;
   try{
     const r=await api('/queue/swap',{method:'POST',body:JSON.stringify({a:picked[0],b:picked[1]})});
-    picked=[];applyState(r);setMsg('adminMsg2','✓ Swapped.','ok');setMsg('approveMsg','');
-  }catch(e){setMsg('adminMsg2',e.message,'err');setMsg('approveMsg',e.message,'err');}
+    picked=[];applyState(r);setMsg('adminMsg2','✓ Swapped.','ok');setMsg('approveMsg','');setMsg('approvedMsg','✓ Swapped.','ok');
+  }catch(e){setMsg('adminMsg2',e.message,'err');setMsg('approveMsg',e.message,'err');setMsg('approvedMsg',e.message,'err');}
 }
 async function registerDiscord(){
   setMsg('adminMsg2','Registering…');
