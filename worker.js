@@ -872,18 +872,29 @@ async function applyDraftOp(env, q, body, isAdmin) {
   if (op === 'lock') {
     if (d.phase !== 'captains') throw new Error('Already locked');
     if (!d.captains[0] || !d.captains[1]) throw new Error('Both captain spots need a player first');
+    const ti = capIdx(by);
+    if (!isAdmin && ti < 0) throw new Error('Only a captain can start the coin toss');
+    // the captain who presses Coin toss is the one who calls Heads or Tails
+    d.flip = { tosser: d.captains[ti >= 0 ? ti : 0], tosserIdx: ti >= 0 ? ti : 0 };
     d.phase = 'flip'; return {};
   }
   if (op === 'flip') {
     if (d.phase !== 'flip') throw new Error('The coin toss is not open right now');
-    const ci = capIdx(by);
-    if (!isAdmin && ci < 0) throw new Error('Only a captain can call the coin toss');
+    const caller = (d.flip && d.flip.tosserIdx) || 0;
+    if (!isAdmin && capIdx(by) !== caller) throw new Error(`${d.captains[caller]} pressed Coin toss, so they call Heads or Tails`);
     const call = body.call === 'tails' ? 'tails' : 'heads';
-    const caller = ci >= 0 ? ci : 0;
     const result = Math.random() < 0.5 ? 'heads' : 'tails';
     const winner = call === result ? caller : other(caller);
     d.flip = { caller: d.captains[caller], call, result, winner: d.captains[winner], winnerIdx: winner };
-    d.turn = winner; d.turnPicks = 0; d.phase = 'pick'; return {};
+    d.phase = 'choose'; return {};
+  }
+  if (op === 'choose') {
+    if (d.phase !== 'choose') throw new Error('Nobody is choosing the pick order right now');
+    const wi = d.flip.winnerIdx;
+    if (!isAdmin && capIdx(by) !== wi) throw new Error(`${d.flip.winner} won the toss, so ${d.flip.winner} chooses`);
+    const first = body.order === 'second' ? other(wi) : wi;
+    d.flip.choice = body.order === 'second' ? 'second' : 'first';
+    d.turn = first; d.turnPicks = 0; d.phase = 'pick'; return {};
   }
   // remaining ops need a pick phase
   if (d.phase !== 'pick') throw new Error('The draft has not started picking yet');
@@ -1367,6 +1378,7 @@ function dcQueueMessage(q) {
     return `**${i + 1}.** ${discordEscape(p.name)} — waiting <t:${Math.floor(p.joinedAt / 1000)}:R>${voters ? ` · 🗳️ ${voters}/${need} votes out` : ''}`;
   });
   const fields = [];
+  if (q.current && q.queue.length >= QUEUE_SIZE) fields.push({ name: '⏳ Waiting', value: `${q.queue.length} players are waiting. The countdown for the next series starts as soon as the current series is ended.` });
   if (q.lobby && q.lobby.endsAt && !q.draft) {
     fields.push({ name: '⏱️ Series starts', value: `<t:${Math.floor(q.lobby.endsAt / 1000)}:R> — ${q.queue.length} players in. ${q.queue.length === QUEUE_SIZE ? 'Balanced squads will be generated.' : `With more than ${QUEUE_SIZE} a **captain draft** starts.`} More players can still join. Press **Start now** to skip the wait.` });
   }
@@ -1377,7 +1389,7 @@ function dcQueueMessage(q) {
       description: (lines.join('\n') || '*Nobody is checked in yet — hit **Join**!*').slice(0, 3800),
       color: 0x5ee1ff,
       fields,
-      footer: { text: `${q.queue.length} checked in · the series starts ${LOBBY_SECONDS / 60} min after ${QUEUE_SIZE} are in (9+ = captain draft) · build r14` },
+      footer: { text: `${q.queue.length} checked in · the series starts ${LOBBY_SECONDS / 60} min after ${QUEUE_SIZE} are in (9+ = captain draft) · build r15` },
     }],
     components: [dcRow([
       dcBtn('Join', 'q:join', 3), dcBtn('Leave', 'q:leave', 4),
@@ -1400,15 +1412,19 @@ function dcDraftMessage(q) {
   const cancel = dcBtn('Cancel draft', 'd:cancel', 4);
   if (d.phase === 'captains') {
     const open = d.captains.some(c => !c);
-    status = '👑 **Choose captains.** The top two players by stats are captains by default. A captain can **Step down** so someone else can **Become captain** — sort it out in voice, then press **Lock captains**.';
-    components = [dcRow([dcBtn('Step down as captain', 'd:down', 2), dcBtn('Become captain', 'd:become', 1, open ? {} : { disabled: true }), dcBtn('Lock captains · coin toss', 'd:lock', 3, open ? { disabled: true } : {}), cancel])];
+    status = '👑 **Choose captains.** The top two players by stats are captains by default. A captain can **Step down** so someone else can **Become captain** — sort it out in voice, then a captain presses **🪙 Coin toss**.';
+    components = [dcRow([dcBtn('Step down as captain', 'd:down', 2), dcBtn('Become captain', 'd:become', 1, open ? {} : { disabled: true }), dcBtn('🪙 Coin toss', 'd:lock', 3, open ? { disabled: true } : {}), cancel])];
   } else if (d.phase === 'flip') {
-    status = `🪙 **Coin toss** — a captain (${d.captains.map(discordEscape).join(' or ')}) calls it. The winner gets first pick.`;
+    status = `🪙 **Coin toss** — **${discordEscape(d.flip.tosser)}** pressed Coin toss, so they call it. Pick **Heads** or **Tails**. The coin is flipped for you. Whoever calls it right chooses first pick or second pick.`;
     components = [dcRow([dcBtn('Heads', 'd:heads', 1), dcBtn('Tails', 'd:tails', 1), cancel])];
+  } else if (d.phase === 'choose') {
+    const f = d.flip;
+    status = `🪙 ${discordEscape(f.caller)} called **${f.call}** — the coin landed on **${f.result.toUpperCase()}**!\n🎉 **${discordEscape(f.winner)}** called it right and chooses: **first pick**, or **second pick** (the second captain usually takes 2 picks).`;
+    components = [dcRow([dcBtn('Take first pick', 'd:first', 3), dcBtn('Take second pick', 'd:second', 1), cancel])];
   } else {
     const f = d.flip;
     const mine = d.turn === 0 ? d.picks1 : d.picks2;
-    status = `${f ? `🪙 ${discordEscape(f.caller)} called **${f.call}** — it landed **${f.result}**, so **${discordEscape(f.winner)}** picks first.\n` : ''}▶ **${discordEscape(turnCap)}** is picking (${mine.length}/${per - 1}). They can pick one or more players, then press **Next pick** to pass the turn.`;
+    status = `${f ? `🪙 ${discordEscape(f.caller)} called **${f.call}** — it landed **${f.result}**. ${discordEscape(f.winner)} chose **${f.choice === 'second' ? 'second pick' : 'first pick'}**.\n` : ''}▶ **${discordEscape(turnCap)}** is picking (${mine.length}/${per - 1}). They can pick one or more players, then press **Next pick** to pass the turn.`;
     const rows = [];
     for (let i = 0; i < 2; i++) {
       const chunk = pool.slice(i * 25, i * 25 + 25);
@@ -2010,11 +2026,21 @@ export class QueueRoom {
         let body;
         if (id === 'd:down') body = { op: 'down', by: tag };
         else if (id === 'd:become') body = { op: 'become', by: tag };
-        else if (id === 'd:lock') body = { op: 'lock', by: tag };
-        else if (id === 'd:heads' || id === 'd:tails') {
+        else if (id === 'd:lock') {
           const by = actFor(d.captains[0]) || actFor(d.captains[1]);
-          if (!by) return dcJson(dcEphemeral('Only a captain can call the coin toss.'));
+          if (!by) return dcJson(dcEphemeral('Only a captain can start the coin toss.'));
+          body = { op: 'lock', by };
+        }
+        else if (id === 'd:heads' || id === 'd:tails') {
+          const tosser = d.flip && d.flip.tosser;
+          const by = actFor(tosser);
+          if (!by) return dcJson(dcEphemeral(`${tosser} pressed Coin toss, so they call Heads or Tails.`));
           body = { op: 'flip', by, call: id === 'd:heads' ? 'heads' : 'tails' };
+        } else if (id === 'd:first' || id === 'd:second') {
+          const win = d.flip && d.flip.winner;
+          const by = actFor(win);
+          if (!by) return dcJson(dcEphemeral(`${win} won the toss, so ${win} chooses.`));
+          body = { op: 'choose', by, order: id === 'd:second' ? 'second' : 'first' };
         } else if (id.startsWith('d:pick')) {
           const by = actFor(d.captains[d.turn]);
           if (!by) return dcJson(dcEphemeral(`It is ${d.captains[d.turn]}'s pick.`));

@@ -120,13 +120,13 @@
   </header>
 
   <div class="page-title">Series Queue</div>
-  <div class="page-sub">Check in for the next 4v4 series. Once 8 players are in, a 3-minute countdown starts (anyone checked in can press Start now). With exactly 8, balanced squads are generated; with more, two captains draft their squads. Then hit Approve to post them to Discord.</div>
+  <div class="page-sub">Check in for the next 4v4 series. Once 8 players are in, a 3-minute countdown starts (anyone checked in can press Start now). With exactly 8, balanced squads are generated; with more, two captains draft their squads. Then hit Approve to post them to Discord. <span style="opacity:.5">(build r15)</span></div>
 
   <!-- Countdown -->
   <div class="panel hidden" id="lobbyPanel" style="border-color:rgba(94,225,255,.5);">
     <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
       <div style="font-size:2rem;font-weight:800;font-variant-numeric:tabular-nums;" id="lobbyClock">3:00</div>
-      <div style="flex:1;min-width:200px;"><div style="font-weight:700;">Series starting…</div><div class="msg" id="lobbyText" style="margin:0;"></div></div>
+      <div style="flex:1;min-width:200px;"><div style="font-weight:700;">Next series</div><div class="msg" id="lobbyText" style="margin:0;"></div></div>
       <button class="btn btn-primary" id="startNowBtn" onclick="startNow()">▶ Start now</button>
     </div>
     <div class="msg" id="startMsg"></div>
@@ -391,8 +391,11 @@ function mkBtn(label,cls,fn,dis){const b=document.createElement('button');b.clas
 function renderDraft(){
   const d=S.draft,q=S.queue||[],mine=norm(myName());
   const L=S.lobby;
-  el('lobbyPanel').classList.toggle('hidden',!(L&&L.endsAt&&!d));
-  if(L&&L.endsAt&&!d){
+  el('lobbyPanel').classList.toggle('hidden',!((L&&L.endsAt&&!d)||(S.current&&q.length>=(S.size||8))));
+  const wait=!!(S.current&&q.length>=(S.size||8));
+  el('lobbyClock').classList.toggle('hidden',wait);el('startNowBtn').classList.toggle('hidden',wait);
+  if(wait){el('lobbyText').textContent=q.length+' players are waiting. The countdown for the next series starts as soon as the current series is ended.';}
+  if(L&&L.endsAt&&!d&&!wait){
     el('lobbyText').textContent=q.length===(S.size||8)?'Exactly '+q.length+' players — balanced squads will be generated.':q.length+' players — a captain draft will start. More players can still join.';
     const inQ=q.some(p=>norm(p.name)===mine);
     el('startNowBtn').disabled=!(inQ||adminToken);
@@ -408,18 +411,23 @@ function renderDraft(){
   const st=el('draftStatus'),ac=el('draftActions');ac.innerHTML='';
   const open=d.captains.some(c=>!c);
   if(d.phase==='captains'){
-    st.innerHTML='<b>Choose captains.</b> The top two players by stats are captains by default. A captain can step down so someone else can become captain — decide in voice, then lock them in.';
+    st.innerHTML='<b>Choose captains.</b> The top two players by stats are captains by default. A captain can step down so someone else can become captain — decide in voice, then a captain presses <b>Coin toss</b>.';
     if(isCap(0)||isCap(1))ac.appendChild(mkBtn('Step down as captain','',()=>draftOp('down')));
     else if(iAmIn)ac.appendChild(mkBtn('Become captain','',()=>draftOp('become'),!open));
-    ac.appendChild(mkBtn('Lock captains · coin toss','btn-primary',()=>draftOp('lock'),open||!iAmIn));
+    ac.appendChild(mkBtn('🪙 Coin toss','btn-primary',()=>draftOp('lock'),open||!(isCap(0)||isCap(1)||adminToken)));
   }else if(d.phase==='flip'){
-    st.innerHTML='<b>Coin toss.</b> A captain calls it — the winner gets first pick.';
-    const can=isCap(0)||isCap(1);
+    const tn=d.flip&&d.flip.tosser,can=!!tn&&norm(tn)===mine;
+    st.innerHTML='🪙 <b>Coin toss.</b> <b>'+esc(tn)+'</b> pressed Coin toss, so '+(can?'<b>you</b> call':'they call')+' it: pick <b>Heads</b> or <b>Tails</b>. The coin is flipped for you, and whoever calls it right chooses first or second pick.';
     ac.appendChild(mkBtn('Heads','btn-primary',()=>draftOp('flip',{call:'heads'}),!can&&!adminToken));
     ac.appendChild(mkBtn('Tails','btn-primary',()=>draftOp('flip',{call:'tails'}),!can&&!adminToken));
+  }else if(d.phase==='choose'){
+    const f=d.flip,can=norm(f.winner)===mine||!!adminToken;
+    st.innerHTML='<div style="font-size:1.5rem;font-weight:800;">🪙 '+f.result.toUpperCase()+'!</div>'+esc(f.caller)+' called <b>'+f.call+'</b>. 🎉 <b>'+esc(f.winner)+'</b> called it right and chooses: first pick, or second pick (the second captain usually takes 2 picks).';
+    ac.appendChild(mkBtn('Take first pick','btn-primary',()=>draftOp('choose',{order:'first'}),!can));
+    ac.appendChild(mkBtn('Take second pick','',()=>draftOp('choose',{order:'second'}),!can));
   }else{
     const f=d.flip,t=d.turn,onClock=isCap(t)||!!adminToken;
-    st.innerHTML=(f?'🪙 '+esc(f.caller)+' called <b>'+f.call+'</b> — it landed <b>'+f.result+'</b>. <b>'+esc(f.winner)+'</b> picks first.<br>':'')+'▶ <b>'+esc(cap(t))+'</b> is picking'+(isCap(t)?' — that\'s you!':'.')+' Pick one or more players, then press Next pick.';
+    st.innerHTML=(f?'🪙 '+esc(f.caller)+' called <b>'+f.call+'</b> — it landed <b>'+f.result+'</b>. '+esc(f.winner)+' chose <b>'+(f.choice==='second'?'second pick':'first pick')+'</b>.<br>':'')+'▶ <b>'+esc(cap(t))+'</b> is picking'+(isCap(t)?' — that\'s you!':'.')+' Pick one or more players, then press Next pick.';
     ac.appendChild(mkBtn('Next pick','btn-primary',()=>draftOp('next'),!onClock||!d.turnPicks));
     ac.appendChild(mkBtn('Undo last pick','',()=>draftOp('undo'),!(isCap(0)||isCap(1)||adminToken)||!d.canUndo));
   }
