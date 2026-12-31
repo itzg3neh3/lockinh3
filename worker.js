@@ -758,6 +758,7 @@ async function mergeSeriesIntoLeaderboard(games, seriesWinner, env, mode) {
 const QUEUE_KEY = 'queue:4v4';
 const QUEUE_SIZE = 8;
 const QUEUE_MAX_LEN = 40;
+const LOBBY_SECONDS = 180;                      // countdown once 8+ are checked in
 const QUEUE_MAX_AGE_MS = 4 * 60 * 60 * 1000;   // check-ins older than this drop off
 const QUEUE_RECORD_TTL = 60 * 60 * 24;          // whole record expires after a day idle
 
@@ -794,11 +795,131 @@ function pruneSquadVotes(q) {
   });
   q.squadVotes = out;
 }
-// When nobody is playing and 8+ are waiting, the next series starts on its own.
-async function maybeStartNextSeries(env, q) {
-  if (q.current || q.queue.length < QUEUE_SIZE) return false;
-  await generateQueueSquads(env, q);
-  return true;
+// Starting a series: once 8+ people are checked in (and nothing is running) a countdown starts. When it ends
+// (or someone presses Start now) exactly 8 players get balanced squads; 9 or more get a captain draft.
+function lobbyEligible(q) { return !q.current && !q.draft && q.queue.length >= QUEUE_SIZE; }
+function syncLobby(q) {
+  if (lobbyEligible(q)) { if (!q.lobby || !q.lobby.endsAt) q.lobby = { endsAt: Date.now() + LOBBY_SECONDS * 1000 }; }
+  else q.lobby = null;
+}
+async function startSeriesNow(env, q) {
+  q.lobby = null;
+  if (!lobbyEligible(q)) return null;
+  if (q.queue.length === QUEUE_SIZE) { await generateQueueSquads(env, q); return 'squads'; }
+  await startDraft(env, q); return 'draft';
+}
+// (kept for the finish route: a new series now starts through the countdown, never instantly)
+async function maybeStartNextSeries() { return false; }
+// Runs at the top of every queue request, and from the Durable Object alarm: starts the series when the countdown is over.
+async function tickLobby(env, store) {
+  const q = await loadQueue(env, store);
+  if (q.lobby && q.lobby.endsAt && q.lobby.endsAt <= Date.now()) {
+    if (lobbyEligible(q)) await startSeriesNow(env, q); else q.lobby = null;
+    await saveQueue(env, q, store);
+    return true;
+  }
+  return false;
+}
+
+// ── Captain draft ────────────────────────────────────────────────────────
+// phases: 'captains' (pick/swap who captains) -> 'flip' (coin toss) -> 'pick' (captains take turns drafting)
+function draftTaken(d) { return new Set([...(d.captains || []).filter(Boolean), ...d.picks1, ...d.picks2].map(normalizeName)); }
+function draftPool(q) { const t = draftTaken(q.draft); return q.queue.filter(p => !t.has(normalizeName(p.name))).map(p => p.name); }
+async function startDraft(env, q) {
+  const lb = await sqLoadLeaderboard(env);
+  const names = q.queue.map(p => p.name);
+  const players = sqScores(names.map(n => sqLookup(lb, n)));
+  const ranked = players.map((p, i) => ({ name: names[i], score: p.score || 0 })).sort((a, b) => b.score - a.score);
+  q.draft = { id: randomId(6), createdAt: Date.now(), phase: 'captains', captains: [ranked[0].name, ranked[1].name], picks1: [], picks2: [], flip: null, turn: 0, turnPicks: 0, lastPick: null };
+}
+async function finishDraft(env, q) {
+  const d = q.draft;
+  const squad1 = [d.captains[0], ...d.picks1], squad2 = [d.captains[1], ...d.picks2];
+  const used = new Set([...squad1, ...squad2].map(normalizeName));
+  q.queue = q.queue.filter(p => !used.has(normalizeName(p.name)));   // everyone not drafted stays in for the next series
+  q.current = { id: randomId(6), createdAt: Date.now(), squad1, squad2, drafted: true };
+  q.draft = null;
+  await rescoreQueueCurrent(env, q);
+}
+// op: down | become | lock | flip | pick | next | undo | cancel
+async function applyDraftOp(env, q, body, isAdmin) {
+  const d = q.draft;
+  if (!d) throw new Error('There is no draft right now');
+  const by = normalizeName(cleanQueueName(body.by || ''));
+  const inQueue = n => q.queue.some(p => normalizeName(p.name) === normalizeName(n));
+  const capIdx = n => d.captains.findIndex(c => c && normalizeName(c) === normalizeName(n));
+  const other = i => (i === 0 ? 1 : 0);
+  const op = body.op;
+  if (op === 'cancel') {
+    if (!isAdmin) throw new Error('Only an admin or moderator can cancel the draft');
+    q.draft = null; return { cancelled: true };
+  }
+  if (!isAdmin && (!by || !inQueue(by))) throw new Error('Only players checked in can use the draft');
+  if ((op === 'down' || op === 'become') && !by) throw new Error('Tell me who you are first (join the queue)');
+  if (op === 'down') {
+    if (d.phase !== 'captains') throw new Error('Captains are locked in');
+    const i = capIdx(by);
+    if (i < 0) throw new Error('You are not a captain');
+    d.captains[i] = null; return {};
+  }
+  if (op === 'become') {
+    if (d.phase !== 'captains') throw new Error('Captains are locked in');
+    if (capIdx(by) >= 0) throw new Error('You are already a captain');
+    const i = d.captains.findIndex(c => !c);
+    if (i < 0) throw new Error('Both captain spots are taken — a captain has to step down first');
+    d.captains[i] = (q.queue.find(p => normalizeName(p.name) === by) || { name: body.by }).name; return {};
+  }
+  if (op === 'lock') {
+    if (d.phase !== 'captains') throw new Error('Already locked');
+    if (!d.captains[0] || !d.captains[1]) throw new Error('Both captain spots need a player first');
+    d.phase = 'flip'; return {};
+  }
+  if (op === 'flip') {
+    if (d.phase !== 'flip') throw new Error('The coin toss is not open right now');
+    const ci = capIdx(by);
+    if (!isAdmin && ci < 0) throw new Error('Only a captain can call the coin toss');
+    const call = body.call === 'tails' ? 'tails' : 'heads';
+    const caller = ci >= 0 ? ci : 0;
+    const result = Math.random() < 0.5 ? 'heads' : 'tails';
+    const winner = call === result ? caller : other(caller);
+    d.flip = { caller: d.captains[caller], call, result, winner: d.captains[winner], winnerIdx: winner };
+    d.turn = winner; d.turnPicks = 0; d.phase = 'pick'; return {};
+  }
+  // remaining ops need a pick phase
+  if (d.phase !== 'pick') throw new Error('The draft has not started picking yet');
+  const turnName = d.captains[d.turn];
+  const myTurn = isAdmin || (by && normalizeName(turnName) === by);
+  const picksOf = i => (i === 0 ? d.picks1 : d.picks2);
+  if (op === 'pick') {
+    if (!myTurn) throw new Error(`It is ${turnName}'s pick`);
+    const target = String(body.player || '');
+    const pool = draftPool(q);
+    const found = pool.find(n => normalizeName(n) === normalizeName(target));
+    if (!found) throw new Error('That player is not available');
+    if (picksOf(d.turn).length >= QUEUE_SIZE / 2 - 1) throw new Error('Your squad is already full');
+    picksOf(d.turn).push(found);
+    d.turnPicks = (d.turnPicks || 0) + 1; d.lastPick = { idx: d.turn, name: found };
+    const full = i => picksOf(i).length >= QUEUE_SIZE / 2 - 1;
+    if (full(0) && full(1)) { await finishDraft(env, q); return { finished: true }; }
+    if (full(d.turn)) { d.turn = other(d.turn); d.turnPicks = 0; }
+    return {};
+  }
+  if (op === 'next') {
+    if (!myTurn) throw new Error(`It is ${turnName}'s pick`);
+    if (!d.turnPicks) throw new Error('Pick at least one player before passing the turn');
+    if (picksOf(other(d.turn)).length >= QUEUE_SIZE / 2 - 1) throw new Error('The other squad is already full');
+    d.turn = other(d.turn); d.turnPicks = 0; return {};
+  }
+  if (op === 'undo') {
+    const lp = d.lastPick;
+    if (!lp) throw new Error('Nothing to undo');
+    if (!isAdmin && !(capIdx(by) >= 0)) throw new Error('Only a captain can undo a pick');
+    const arr = picksOf(lp.idx);
+    const k = arr.findIndex(n => normalizeName(n) === normalizeName(lp.name));
+    if (k >= 0) arr.splice(k, 1);
+    d.turn = lp.idx; d.turnPicks = Math.max(0, (d.turnPicks || 0) - (d.turn === lp.idx ? 1 : 0)); d.lastPick = null; return {};
+  }
+  throw new Error('Unknown draft action');
 }
 
 function kvQueueStore(env) {
@@ -816,12 +937,14 @@ async function loadQueue(env, store) {
   const cutoff = Date.now() - QUEUE_MAX_AGE_MS;
   q.queue = q.queue.filter(p => p && p.name && p.joinedAt > cutoff);
   if (q.current && q.current.createdAt < cutoff) q.current = null; // a finished series' squads and maps don't linger
+  if (q.draft && q.draft.createdAt < cutoff) q.draft = null;
   pruneQueueVotes(q); pruneSquadVotes(q);
   return q;
 }
 
 async function saveQueue(env, q, store) {
   store = store || kvQueueStore(env);
+  syncLobby(q);
   q.version = (q.version || 0) + 1;
   q.updatedAt = Date.now();
   await store.put(JSON.stringify(q));
@@ -832,6 +955,8 @@ function publicQueue(q) {
     queue: q.queue.map(p => ({ name: p.name, joinedAt: p.joinedAt, voters: ((q.votes || {})[normalizeName(p.name)] || []).map(k => (q.queue.find(x => normalizeName(x.name) === k) || {}).name).filter(Boolean) })),
     votesNeeded: votesNeeded(q),
     current: q.current ? { id: q.current.id, createdAt: q.current.createdAt, squad1: q.current.squad1, squad2: q.current.squad2, meta: q.current.meta || {}, gapPct: q.current.gapPct, leader: q.current.leader, balanceLabel: q.current.balanceLabel, maps: q.current.maps || null, approved: !!q.current.approved, approvedAt: q.current.approvedAt || 0, votes: Object.fromEntries(Object.keys(q.squadVotes || {}).map(t => [(squadNames(q).find(n => normalizeName(n) === t) || t), q.squadVotes[t].map(k => squadNames(q).find(n => normalizeName(n) === k) || k)])), votesNeeded: squadVotesNeeded(q) } : null,
+    lobby: q.lobby && q.lobby.endsAt ? { endsAt: q.lobby.endsAt } : null,
+    draft: q.draft ? { id: q.draft.id, phase: q.draft.phase, captains: q.draft.captains, picks1: q.draft.picks1, picks2: q.draft.picks2, flip: q.draft.flip, turn: q.draft.turn, turnPicks: q.draft.turnPicks || 0, canUndo: !!q.draft.lastPick, pool: draftPool(q), perSquad: QUEUE_SIZE / 2 } : null,
     version: q.version || 0,
     updatedAt: q.updatedAt || 0,
     size: QUEUE_SIZE,
@@ -1241,22 +1366,71 @@ function dcQueueMessage(q) {
     const voters = ((q.votes || {})[normalizeName(p.name)] || []).length;
     return `**${i + 1}.** ${discordEscape(p.name)} — waiting <t:${Math.floor(p.joinedAt / 1000)}:R>${voters ? ` · 🗳️ ${voters}/${need} votes out` : ''}`;
   });
+  const fields = [];
+  if (q.lobby && q.lobby.endsAt && !q.draft) {
+    fields.push({ name: '⏱️ Series starts', value: `<t:${Math.floor(q.lobby.endsAt / 1000)}:R> — ${q.queue.length} players in. ${q.queue.length === QUEUE_SIZE ? 'Balanced squads will be generated.' : `With more than ${QUEUE_SIZE} a **captain draft** starts.`} More players can still join. Press **Start now** to skip the wait.` });
+  }
   return {
     allowed_mentions: { parse: [] },
     embeds: [{
-      title: q.current ? '⏳ In For Next Series' : '🔒 Lock in H3 — 4v4 Check-In',
+      title: q.draft ? '🏆 Captain Draft in progress' : q.current ? '⏳ In For Next Series' : '🔒 Lock in H3 — 4v4 Check-In',
       description: (lines.join('\n') || '*Nobody is checked in yet — hit **Join**!*').slice(0, 3800),
       color: 0x5ee1ff,
-      footer: { text: `${q.queue.length}/${QUEUE_SIZE} checked in · squads are generated at ${QUEUE_SIZE} · build r13` },
+      fields,
+      footer: { text: `${q.queue.length} checked in · the series starts ${LOBBY_SECONDS / 60} min after ${QUEUE_SIZE} are in (9+ = captain draft) · build r14` },
     }],
     components: [dcRow([
       dcBtn('Join', 'q:join', 3), dcBtn('Leave', 'q:leave', 4),
-      dcBtn('Vote out', 'q:vote', 2, (q.queue.length >= 3 || (q.current && !q.current.approved && q.queue.length >= 1)) ? {} : { disabled: true }),
+      dcBtn('Vote out', 'q:vote', 2, (!q.draft && (q.queue.length >= 3 || (q.current && !q.current.approved && q.queue.length >= 1))) ? {} : { disabled: true }),
       { type: 2, label: 'Website', style: 5, url: `${SITE_ORIGIN}/queue.html` },
+      ...(q.lobby && q.lobby.endsAt && !q.draft ? [dcBtn('▶ Start now', 'q:start', 1)] : []),
     ]), dcRow([
       dcBtn('End series', 'q:end', 4, q.current ? {} : { disabled: true }),
       dcBtn('Reset queue', 'q:reset', 2),
     ])],
+  };
+}
+
+function dcDraftMessage(q) {
+  const d = q.draft, per = QUEUE_SIZE / 2;
+  const slots = (cap, picks) => { const a = [cap ? `👑 ${discordEscape(cap)}` : '👑 *open — Become captain*', ...picks.map(discordEscape)]; while (a.length < per) a.push('—'); return a.join('\n'); };
+  const pool = draftPool(q);
+  const turnCap = d.captains[d.turn];
+  let status, components;
+  const cancel = dcBtn('Cancel draft', 'd:cancel', 4);
+  if (d.phase === 'captains') {
+    const open = d.captains.some(c => !c);
+    status = '👑 **Choose captains.** The top two players by stats are captains by default. A captain can **Step down** so someone else can **Become captain** — sort it out in voice, then press **Lock captains**.';
+    components = [dcRow([dcBtn('Step down as captain', 'd:down', 2), dcBtn('Become captain', 'd:become', 1, open ? {} : { disabled: true }), dcBtn('Lock captains · coin toss', 'd:lock', 3, open ? { disabled: true } : {}), cancel])];
+  } else if (d.phase === 'flip') {
+    status = `🪙 **Coin toss** — a captain (${d.captains.map(discordEscape).join(' or ')}) calls it. The winner gets first pick.`;
+    components = [dcRow([dcBtn('Heads', 'd:heads', 1), dcBtn('Tails', 'd:tails', 1), cancel])];
+  } else {
+    const f = d.flip;
+    const mine = d.turn === 0 ? d.picks1 : d.picks2;
+    status = `${f ? `🪙 ${discordEscape(f.caller)} called **${f.call}** — it landed **${f.result}**, so **${discordEscape(f.winner)}** picks first.\n` : ''}▶ **${discordEscape(turnCap)}** is picking (${mine.length}/${per - 1}). They can pick one or more players, then press **Next pick** to pass the turn.`;
+    const rows = [];
+    for (let i = 0; i < 2; i++) {
+      const chunk = pool.slice(i * 25, i * 25 + 25);
+      if (chunk.length) rows.push(dcRow([{ type: 3, custom_id: 'd:pick:' + (i + 1), placeholder: i ? 'More players…' : `${turnCap}: pick a player…`, options: chunk.map(n => ({ label: n.slice(0, 100), value: n.slice(0, 100) })) }]));
+    }
+    rows.push(dcRow([dcBtn('Next pick', 'd:next', 1, d.turnPicks ? {} : { disabled: true }), dcBtn('Undo last pick', 'd:undo', 2, d.lastPick ? {} : { disabled: true }), cancel]));
+    components = rows;
+  }
+  return {
+    allowed_mentions: { parse: [] },
+    embeds: [{
+      title: '🏆 Lock in H3 — Captain Draft',
+      description: status.slice(0, 3000),
+      color: 0xfbbf24,
+      fields: [
+        { name: '🔴 Squad 1 (Red)', value: slots(d.captains[0], d.picks1), inline: true },
+        { name: '🔵 Squad 2 (Blue)', value: slots(d.captains[1], d.picks2), inline: true },
+        { name: `Available (${pool.length})`, value: pool.map(discordEscape).join(', ').slice(0, 1000) || '—' },
+      ],
+      footer: { text: 'Only the captain on the clock can pick' },
+    }],
+    components,
   };
 }
 
@@ -1343,6 +1517,7 @@ async function dcTagChoices(env, typed) {
 
 
 async function handleQueueRoute({ request, url, env, ctx, origin, store, isAdmin }) {
+    if (url.pathname === '/queue' || url.pathname.startsWith('/queue/')) { try { await tickLobby(env, store); } catch (e) { console.log('Lobby tick failed:', e && e.message); } }
     if (request.method === 'GET' && url.pathname === '/queue') {
       try { return jsonResponse(publicQueue(await loadQueue(env, store)), 200, origin); }
       catch (err) { return jsonResponse({ error: err.message }, 500, origin); }
@@ -1359,10 +1534,8 @@ async function handleQueueRoute({ request, url, env, ctx, origin, store, isAdmin
         }
         if (q.queue.length >= QUEUE_MAX_LEN) throw new Error('The queue is full right now');
         q.queue.push({ name, joinedAt: Date.now() });
-        let generated = false;
-        if (!q.current && q.queue.length >= QUEUE_SIZE) { await generateQueueSquads(env, q); generated = true; }
-        await saveQueue(env, q, store);
-        return jsonResponse({ ok: true, generated, ...publicQueue(q) }, 200, origin);
+        await saveQueue(env, q, store);   // starts the countdown when the 8th player is in
+        return jsonResponse({ ok: true, generated: false, ...publicQueue(q) }, 200, origin);
       } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
     }
 
@@ -1375,6 +1548,7 @@ async function handleQueueRoute({ request, url, env, ctx, origin, store, isAdmin
         const { voter, target } = await request.json();
         const kv = normalizeName(cleanQueueName(voter)), kt = normalizeName(cleanQueueName(target));
         const q = await loadQueue(env, store);
+        if (q.draft) throw new Error('Voting is paused while the captain draft is running');
         const vloc = kv ? locateQueuePlayer(q, kv) : null, tloc = kt ? locateQueuePlayer(q, kt) : null;
         if (!vloc) throw new Error('Only players who are checked in can vote');
         if (!tloc) throw new Error('That player is no longer in the queue');
@@ -1421,9 +1595,32 @@ async function handleQueueRoute({ request, url, env, ctx, origin, store, isAdmin
         const { name } = await request.json();
         const k = normalizeName(cleanQueueName(name));
         const q = await loadQueue(env, store);
+        if (q.draft && draftTaken(q.draft).has(k)) throw new Error('You are a captain or already picked in the draft — ask an admin to cancel the draft first');
         q.queue = q.queue.filter(p => normalizeName(p.name) !== k);
         await saveQueue(env, q, store);
         return jsonResponse({ ok: true, ...publicQueue(q) }, 200, origin);
+      } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
+    }
+
+    // Start the series now instead of waiting for the countdown (anyone checked in), and the captain draft.
+    if (request.method === 'POST' && url.pathname === '/queue/start') {
+      try {
+        const body = await request.json().catch(() => ({}));
+        const q = await loadQueue(env, store);
+        if (!isAdmin && !q.queue.some(p => normalizeName(p.name) === normalizeName(cleanQueueName(body.by || '')))) throw new Error('Only players who are checked in can start the series');
+        if (!lobbyEligible(q)) throw new Error(q.current ? 'A series is already set up' : q.draft ? 'The draft is already running' : `Need ${QUEUE_SIZE} players checked in`);
+        const kind = await startSeriesNow(env, q);
+        await saveQueue(env, q, store);
+        return jsonResponse({ ok: true, started: kind, ...publicQueue(q) }, 200, origin);
+      } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
+    }
+    if (request.method === 'POST' && url.pathname === '/queue/draft') {
+      try {
+        const body = await request.json();
+        const q = await loadQueue(env, store);
+        const out = await applyDraftOp(env, q, body, isAdmin);
+        await saveQueue(env, q, store);
+        return jsonResponse({ ok: true, ...out, ...publicQueue(q) }, 200, origin);
       } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
     }
 
@@ -1490,6 +1687,7 @@ async function handleQueueRoute({ request, url, env, ctx, origin, store, isAdmin
         const { name } = await request.json();
         const k = normalizeName(cleanQueueName(name));
         const q = await loadQueue(env, store);
+        if (q.draft && draftTaken(q.draft).has(k)) throw new Error('That player is a captain or already drafted — cancel the draft first');
         q.queue = q.queue.filter(p => normalizeName(p.name) !== k);
         await saveQueue(env, q, store);
         return jsonResponse({ ok: true, ...publicQueue(q) }, 200, origin);
@@ -1501,8 +1699,8 @@ async function handleQueueRoute({ request, url, env, ctx, origin, store, isAdmin
       try {
         const { scope } = await request.json();
         const q = await loadQueue(env, store);
-        if (scope === 'squads' || scope === 'all') q.current = null;
-        if (scope === 'queue' || scope === 'all') q.queue = [];
+        if (scope === 'squads' || scope === 'all') { q.current = null; q.draft = null; }
+        if (scope === 'queue' || scope === 'all') { q.queue = []; q.draft = null; }
         await saveQueue(env, q, store);
         return jsonResponse({ ok: true, ...publicQueue(q) }, 200, origin);
       } catch (err) { return jsonResponse({ error: err.message }, 400, origin); }
@@ -1556,9 +1754,26 @@ export class QueueRoom {
     this.store = { get: () => storage.get('q'), put: raw => storage.put('q', raw) };
   }
   fetch(request) {
-    const run = this.chain.then(() => this._handle(request));
+    const run = this.chain.then(() => this._handle(request)).then(async res => { await this._armAlarm(); return res; });
     this.chain = run.catch(() => {});
     return run;
+  }
+  // The countdown ends on its own: the alarm wakes the Durable Object, which starts the series and updates Discord.
+  async alarm() {
+    const run = this.chain.then(async () => {
+      try { if (await tickLobby(this.env, this.store)) this._scheduleSync(); } catch (e) { console.log('Alarm tick failed:', e && e.message); }
+      await this._armAlarm();
+    });
+    this.chain = run.catch(() => {});
+    return run;
+  }
+  async _armAlarm() {
+    try {
+      const raw = await this.state.storage.get('q');
+      const q = raw ? JSON.parse(raw) : null;
+      if (q && q.lobby && q.lobby.endsAt) await this.state.storage.setAlarm(Math.max(Date.now() + 500, q.lobby.endsAt));
+      else await this.state.storage.deleteAlarm();
+    } catch (e) { /* alarms unavailable: the next request still starts the series */ }
   }
   _ctx(botActive) { return { waitUntil: p => this.state.waitUntil(p), botActive: !!botActive }; }
   async _handle(request) {
@@ -1599,6 +1814,23 @@ export class QueueRoom {
     let dirty = false;
     try { await edit(dc.queueMsgId, dcQueueMessage(q)); }
     catch (e) { if (e.status === 404) { const m = await post(dcQueueMessage(q)); dc.queueMsgId = m.id; dirty = true; } else throw e; }
+    if (q.draft) {
+      const payload = dcDraftMessage(q);
+      if (dc.draftFor !== q.draft.id || !dc.draftMsgId) {
+        if (dc.draftMsgId) { try { await edit(dc.draftMsgId, { content: '*Draft closed.*', components: [] }); } catch (e) { /* gone */ } }
+        const byTag = (await this.state.storage.get('dcin')) || {};
+        const ids = [];
+        const who = q.draft.captains.map(n => { const id = n && byTag[normalizeName(n)]; if (id) ids.push(id); return id ? `<@${id}>` : discordEscape(n); });
+        const m = await post({ ...payload, content: `🏆 **Captain draft!** ${q.queue.length} players are in. Default captains: ${who.join(' and ')}. Sort out the captains in voice, then lock them in.`.slice(0, 1900), allowed_mentions: { users: [...new Set(ids)] } });
+        dc.draftMsgId = m.id; dc.draftFor = q.draft.id; dirty = true;
+      } else {
+        try { await edit(dc.draftMsgId, payload); }
+        catch (e) { if (e.status === 404) { const m = await post(payload); dc.draftMsgId = m.id; dirty = true; } else throw e; }
+      }
+    } else if (dc.draftMsgId) {
+      try { await edit(dc.draftMsgId, { content: q.current ? '*Draft finished.*' : '*Draft cancelled.*', components: [] }); } catch (e) { /* gone */ }
+      dc.draftMsgId = null; dc.draftFor = null; dirty = true;
+    }
     if (q.current) {
       const payload = dcSquadsMessage(q);
       if (dc.squadsFor !== q.current.id || !dc.squadsMsgId) {
@@ -1748,6 +1980,57 @@ export class QueueRoom {
         return dcJson(r.ok ? { type: 7, data: { content: `✅ You're in as **${discordEscape(tag)}**. Change it anytime with /mytag.`, components: [] } } : fail(r));
       }
       if (id === 'q:tag:pick') return this._modal();
+      if (id === 'q:start') {
+        const tag = (await this._users())[uid];
+        if (!tag) return dcJson(dcEphemeral('Click **Join** first so I know who you are.'));
+        const r = await this._route('/queue/start', { by: tag });
+        return dcJson(r.ok ? { type: 6 } : fail(r));
+      }
+      if (id.startsWith('d:')) {
+        const q = await loadQueue(this.env, this.store);
+        const d = q.draft;
+        if (!d) return dcJson(dcEphemeral('There is no draft running right now.'));
+        const tag = (await this._users())[uid];
+        const dcin = (await this.state.storage.get('dcin')) || {};
+        const inQ = n => !!n && q.queue.some(p => normalizeName(p.name) === normalizeName(n));
+        // act as a captain: either it is you, or the captain checked in on the website (no Discord account known) and you are in the queue
+        const actFor = capName => {
+          if (!capName) return null;
+          if (tag && normalizeName(tag) === normalizeName(capName)) return capName;
+          if (!dcin[normalizeName(capName)] && inQ(tag)) return capName;
+          return null;
+        };
+        if (id === 'd:cancel') {
+          if (!(await this._isStaff(it))) return dcJson(dcEphemeral('Only admins, moderators and enforcers can cancel the draft.'));
+          const r = await this._route('/queue/draft', { op: 'cancel' }, true);
+          if (r.ok) await this._log(uid, '🛑 Draft cancelled');
+          return dcJson(r.ok ? { type: 6 } : fail(r));
+        }
+        if (!tag) return dcJson(dcEphemeral('Click **Join** (or use `/mytag`) first so I know who you are.'));
+        let body;
+        if (id === 'd:down') body = { op: 'down', by: tag };
+        else if (id === 'd:become') body = { op: 'become', by: tag };
+        else if (id === 'd:lock') body = { op: 'lock', by: tag };
+        else if (id === 'd:heads' || id === 'd:tails') {
+          const by = actFor(d.captains[0]) || actFor(d.captains[1]);
+          if (!by) return dcJson(dcEphemeral('Only a captain can call the coin toss.'));
+          body = { op: 'flip', by, call: id === 'd:heads' ? 'heads' : 'tails' };
+        } else if (id.startsWith('d:pick')) {
+          const by = actFor(d.captains[d.turn]);
+          if (!by) return dcJson(dcEphemeral(`It is ${d.captains[d.turn]}'s pick.`));
+          body = { op: 'pick', by, player: values[0] };
+        } else if (id === 'd:next') {
+          const by = actFor(d.captains[d.turn]);
+          if (!by) return dcJson(dcEphemeral(`It is ${d.captains[d.turn]}'s turn.`));
+          body = { op: 'next', by };
+        } else if (id === 'd:undo') {
+          const by = actFor(d.captains[0]) || actFor(d.captains[1]);
+          if (!by) return dcJson(dcEphemeral('Only a captain can undo a pick.'));
+          body = { op: 'undo', by };
+        } else return dcJson({ type: 6 });
+        const r = await this._route('/queue/draft', body);
+        return dcJson(r.ok ? { type: 6 } : fail(r));
+      }
       if (id === 'q:vote' || id === 's:vote') {
         const tag = (await this._users())[uid];
         const q = await loadQueue(this.env, this.store);

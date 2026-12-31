@@ -59,6 +59,7 @@
   .empty { color: var(--muted); font-size: 14px; padding: 6px 2px; }
   .squads { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
   .squad { border-radius: 10px; padding: 1rem 1.1rem; }
+  .squad.on-clock { box-shadow: 0 0 0 2px #fbbf24; }
   .squad.s1 { background: var(--s1-dim); border: 1px solid var(--s1-border); }
   .squad.s2 { background: var(--s2-dim); border: 1px solid var(--s2-border); }
   .squad-title { font-family: 'Barlow Condensed', sans-serif; font-size: 18px; font-weight: 800; letter-spacing: 2px; text-transform: uppercase; margin-bottom: 8px; }
@@ -119,7 +120,29 @@
   </header>
 
   <div class="page-title">Series Queue</div>
-  <div class="page-sub">Check in for the next 4v4 series. When 8 players are in, balanced squads are generated automatically. Fix any swaps, then hit Approve to post them to Discord.</div>
+  <div class="page-sub">Check in for the next 4v4 series. Once 8 players are in, a 3-minute countdown starts (anyone checked in can press Start now). With exactly 8, balanced squads are generated; with more, two captains draft their squads. Then hit Approve to post them to Discord.</div>
+
+  <!-- Countdown -->
+  <div class="panel hidden" id="lobbyPanel" style="border-color:rgba(94,225,255,.5);">
+    <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
+      <div style="font-size:2rem;font-weight:800;font-variant-numeric:tabular-nums;" id="lobbyClock">3:00</div>
+      <div style="flex:1;min-width:200px;"><div style="font-weight:700;">Series starting…</div><div class="msg" id="lobbyText" style="margin:0;"></div></div>
+      <button class="btn btn-primary" id="startNowBtn" onclick="startNow()">▶ Start now</button>
+    </div>
+    <div class="msg" id="startMsg"></div>
+  </div>
+
+  <!-- Captain draft -->
+  <div class="panel hidden" id="draftPanel" style="border-color:rgba(251,191,36,.55);">
+    <div class="panel-head"><div class="panel-title">🏆 Captain Draft</div>
+      <button class="btn btn-small btn-danger hidden" id="draftCancel" onclick="draftOp('cancel')">Cancel draft (admin)</button></div>
+    <div id="draftStatus" style="margin-bottom:10px;line-height:1.5;"></div>
+    <div id="draftActions" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;"></div>
+    <div class="squads" id="draftSquads"></div>
+    <div style="margin-top:12px;font-weight:700;" id="poolTitle"></div>
+    <div id="draftPool" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;"></div>
+    <div class="msg" id="draftMsg"></div>
+  </div>
 
   <!-- Current squads -->
   <div class="panel hidden" id="currentPanel">
@@ -285,7 +308,7 @@ async function checkIn(){
     const r=await api('/queue/join',{method:'POST',body:JSON.stringify({name})});
     lsSet(NAME_KEY,name);
     applyState(r);
-    setMsg('joinMsg',r.generated?'✓ You\'re in — squads have been generated!':'✓ You\'re checked in.','ok');
+    setMsg('joinMsg','✓ You\'re checked in.','ok');
     el('joinForm').classList.remove('open');el('joinBtn').textContent='Join';
     if(el('tagSelect').value==='__new__'){el('newTag').value='';loadPlayers();}
     verifyJoin(name);
@@ -345,11 +368,87 @@ setInterval(tickWaits,1000);
 function swapMode(){return !!(adminToken||(S.current&&!S.current.approved));}
 // squads can be traded at any time while a series is set up (after approval too)
 function squadSwapMode(){return !!(adminToken||S.current);}
+async function startNow(){
+  setMsg('startMsg','');
+  try{applyState(await api('/queue/start',{method:'POST',body:JSON.stringify({by:myName()})}));}
+  catch(e){setMsg('startMsg',e.message,'err');}
+}
+async function draftOp(op,extra){
+  setMsg('draftMsg','');
+  if(op==='cancel'&&!confirm('Cancel the draft and return everyone to the queue?'))return;
+  try{applyState(await api('/queue/draft',{method:'POST',body:JSON.stringify(Object.assign({op,by:myName()},extra||{}))}));}
+  catch(e){setMsg('draftMsg',e.message,'err');if(e.data)applyState(e.data);}
+}
+function lobbyTick(){
+  const L=S.lobby;if(!L||!L.endsAt)return;
+  const ms=L.endsAt-(Date.now()+clockOffset);
+  const sec=Math.max(0,Math.ceil(ms/1000));
+  el('lobbyClock').textContent=Math.floor(sec/60)+':'+String(sec%60).padStart(2,'0');
+  if(ms<=0&&!lobbyTick.fired){lobbyTick.fired=true;setTimeout(()=>{refresh();lobbyTick.fired=false;},1200);}
+}
+setInterval(lobbyTick,500);
+function mkBtn(label,cls,fn,dis){const b=document.createElement('button');b.className='btn '+cls;b.textContent=label;b.onclick=fn;if(dis)b.disabled=true;return b;}
+function renderDraft(){
+  const d=S.draft,q=S.queue||[],mine=norm(myName());
+  const L=S.lobby;
+  el('lobbyPanel').classList.toggle('hidden',!(L&&L.endsAt&&!d));
+  if(L&&L.endsAt&&!d){
+    el('lobbyText').textContent=q.length===(S.size||8)?'Exactly '+q.length+' players — balanced squads will be generated.':q.length+' players — a captain draft will start. More players can still join.';
+    const inQ=q.some(p=>norm(p.name)===mine);
+    el('startNowBtn').disabled=!(inQ||adminToken);
+    lobbyTick();
+  }
+  el('draftPanel').classList.toggle('hidden',!d);
+  if(!d)return;
+  const per=d.perSquad||4;
+  const cap=i=>d.captains[i];
+  const isCap=i=>cap(i)&&norm(cap(i))===mine;
+  const iAmIn=q.some(p=>norm(p.name)===mine)||(d.captains.some(c=>c&&norm(c)===mine));
+  el('draftCancel').classList.toggle('hidden',!adminToken);
+  const st=el('draftStatus'),ac=el('draftActions');ac.innerHTML='';
+  const open=d.captains.some(c=>!c);
+  if(d.phase==='captains'){
+    st.innerHTML='<b>Choose captains.</b> The top two players by stats are captains by default. A captain can step down so someone else can become captain — decide in voice, then lock them in.';
+    if(isCap(0)||isCap(1))ac.appendChild(mkBtn('Step down as captain','',()=>draftOp('down')));
+    else if(iAmIn)ac.appendChild(mkBtn('Become captain','',()=>draftOp('become'),!open));
+    ac.appendChild(mkBtn('Lock captains · coin toss','btn-primary',()=>draftOp('lock'),open||!iAmIn));
+  }else if(d.phase==='flip'){
+    st.innerHTML='<b>Coin toss.</b> A captain calls it — the winner gets first pick.';
+    const can=isCap(0)||isCap(1);
+    ac.appendChild(mkBtn('Heads','btn-primary',()=>draftOp('flip',{call:'heads'}),!can&&!adminToken));
+    ac.appendChild(mkBtn('Tails','btn-primary',()=>draftOp('flip',{call:'tails'}),!can&&!adminToken));
+  }else{
+    const f=d.flip,t=d.turn,onClock=isCap(t)||!!adminToken;
+    st.innerHTML=(f?'🪙 '+esc(f.caller)+' called <b>'+f.call+'</b> — it landed <b>'+f.result+'</b>. <b>'+esc(f.winner)+'</b> picks first.<br>':'')+'▶ <b>'+esc(cap(t))+'</b> is picking'+(isCap(t)?' — that\'s you!':'.')+' Pick one or more players, then press Next pick.';
+    ac.appendChild(mkBtn('Next pick','btn-primary',()=>draftOp('next'),!onClock||!d.turnPicks));
+    ac.appendChild(mkBtn('Undo last pick','',()=>draftOp('undo'),!(isCap(0)||isCap(1)||adminToken)||!d.canUndo));
+  }
+  const sq=el('draftSquads');sq.innerHTML='';
+  [['s1','Squad 1 (Red)',cap(0),d.picks1],['s2','Squad 2 (Blue)',cap(1),d.picks2]].forEach(([cls,title,c,picks],i)=>{
+    const box=document.createElement('div');box.className='squad '+cls+(d.phase==='pick'&&d.turn===i?' on-clock':'');
+    const tt=document.createElement('div');tt.className='squad-title';tt.textContent=title+(d.phase==='pick'&&d.turn===i?' — picking':'');box.appendChild(tt);
+    const rows=[[c?c:'(open — become captain)',true],...picks.map(n=>[n,false])];
+    while(rows.length<per)rows.push(['—',false]);
+    rows.forEach(([n,isC])=>{const p=document.createElement('div');p.className='squad-player';const nm=document.createElement('span');nm.textContent=n;p.appendChild(nm);
+      if(isC&&c){const tg=document.createElement('span');tg.className='tag tag-cap';tg.textContent='Captain';p.appendChild(tg);}box.appendChild(p);});
+    sq.appendChild(box);
+  });
+  const pool=d.pool||[];
+  el('poolTitle').textContent='Available players ('+pool.length+')';
+  const pl=el('draftPool');pl.innerHTML='';
+  const canPick=d.phase==='pick'&&(isCap(d.turn)||adminToken);
+  pool.forEach(n=>{
+    const b=document.createElement('button');b.className='btn btn-small'+(canPick?' btn-primary':'');b.textContent=n+(canPick?' ＋':'');
+    if(canPick)b.onclick=()=>draftOp('pick',{player:n});else b.disabled=true;pl.appendChild(b);
+  });
+}
+function esc(t){return String(t).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
 function render(){
+  renderDraft();
   const size=S.size||8;
   const q=S.queue||[];
   // queue
-  el('queueTitle').textContent=S.current?'In For Next Series':'Check-In Queue';
+  el('queueTitle').textContent=S.draft?'Players in the Draft':S.current?'In For Next Series':'Check-In Queue';
   el('countPill').textContent=q.length+'/'+size;
   const slots=el('slots');slots.innerHTML='';
   for(let i=0;i<size;i++){const d=document.createElement('div');d.className='slot'+(i<q.length?' on':'');slots.appendChild(d);}
@@ -375,7 +474,7 @@ function render(){
     // vote-to-remove: only for checked-in players, on other people
     const iAmIn=mine&&q.some(x=>norm(x.name)===mine);
     const vs=p.voters||[];
-    if(iAmIn&&norm(p.name)!==mine&&!adminToken&&q.length>=3){
+    if(iAmIn&&!S.draft&&norm(p.name)!==mine&&!adminToken&&q.length>=3){
       const iVoted=vs.some(v=>norm(v)===mine);
       const vb=document.createElement('button');vb.className='btn btn-small'+(iVoted?' btn-danger':'');
       vb.textContent=(iVoted?'Voted ':'Vote out ')+vs.length+'/'+(S.votesNeeded||2);
