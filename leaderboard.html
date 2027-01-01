@@ -275,7 +275,7 @@
   </div>
   <div class="admin-panel" id="adminPanel">
     <div class="admin-title">⚠ Player Management</div>
-    <div class="admin-sub">Edit stats, restore backups, merge duplicates, or delete entries.</div>
+    <div class="admin-sub">Restore backups, rename or merge players, or delete entries.</div>
     <div class="admin-mode-note" id="adminModeNote">Currently managing: <strong>4v4 Leaderboard</strong></div>
     <div id="adminLocked">
       <div class="admin-password-wrap">
@@ -302,8 +302,8 @@
         <div class="admin-msg" id="snapshotMsg"></div>
       </div>
       <div class="admin-section">
-        <div class="admin-section-title">✏️ Edit Player Stats</div>
-        <p style="font-size:13px;color:var(--muted);margin-bottom:0.75rem">Click Edit next to any player to manually correct their stats.</p>
+        <div class="admin-section-title">🗑️ Delete a Player</div>
+        <p style="font-size:13px;color:var(--muted);margin-bottom:0.75rem">Permanently removes a player from this leaderboard. Use Restore Backup if you delete someone by mistake.</p>
         <div class="admin-player-list" id="adminPlayerList"></div>
         <div class="admin-msg" id="editMsg"></div>
       </div>
@@ -395,49 +395,6 @@
         <label style="display:flex;align-items:center;gap:8px;margin-top:10px;font-size:13px;color:var(--muted);cursor:pointer"><input type="checkbox" id="mergeRemember" checked> Also merge this name automatically in future series</label>
         <div class="admin-msg" id="mergeMsg"></div>
       </div>
-    </div>
-  </div>
-</div>
-
-<!-- Edit Modal -->
-<div class="modal-overlay" id="editModal">
-  <div class="modal">
-    <div class="modal-title" id="modalPlayerName">Edit Player</div>
-    <div class="modal-sub">Enter the correct stats from your records.</div>
-    <input type="hidden" id="editKey">
-    <div class="modal-grid">
-      <div class="modal-section-label">Series Record</div>
-      <div class="modal-field"><label>Sessions Played</label><input type="number" id="editPlayed" min="0"></div>
-      <div class="modal-field"><label>Won</label><input type="number" id="editWon" min="0"></div>
-      <div class="modal-field"><label>Lost</label><input type="number" id="editLost" min="0"></div>
-      <div class="modal-field" id="tiedField"><label>Tied</label><input type="number" id="editTied" min="0"></div>
-      <hr class="modal-divider">
-      <div class="modal-section-label">Combat Stats</div>
-      <div class="modal-field"><label>Kills</label><input type="number" id="editKills" min="0"></div>
-      <div class="modal-field"><label>Deaths</label><input type="number" id="editDeaths" min="0"></div>
-      <div class="modal-field full" id="assistsField"><label>Assists</label><input type="number" id="editAssists" min="0"></div>
-      <hr class="modal-divider" id="objDivider">
-      <div class="modal-section-label" id="objSectionLabel">Objective Stats</div>
-      <div class="modal-field" id="flagCapsField"><label>Flag Caps</label><input type="number" id="editFlagCaps" min="0"></div>
-      <div class="modal-field" id="hillSecsField"><label>Hill Time (seconds)</label><input type="number" id="editHillSecs" min="0"></div>
-      <div class="modal-field" id="ballSecsField"><label>Ball Time (seconds)</label><input type="number" id="editBallSecs" min="0"></div>
-      <hr class="modal-divider" id="awardsDivider">
-      <div class="modal-section-label" id="awardsSectionLabel">Award Counts</div>
-      <div class="modal-field" id="seriesMVPCountField"><label>Series MVP Wins</label><input type="number" id="editSeriesMVPCount" min="0"></div>
-      <div class="modal-field" id="topFraggerCountField"><label>Top Fragger Wins</label><input type="number" id="editTopFraggerCount" min="0"></div>
-      <div class="modal-field" id="topShitterCountField"><label>Top Shitter Wins</label><input type="number" id="editTopShitterCount" min="0"></div>
-      <div class="modal-field" id="assistKingCountField"><label>Assist King Wins</label><input type="number" id="editAssistKingCount" min="0"></div>
-      <div class="modal-field" id="objMVPCountField"><label>OBJ MVP Wins</label><input type="number" id="editObjMVPCount" min="0"></div>
-      <hr class="modal-divider" id="objSeriesDivider">
-      <div class="modal-section-label" id="objSeriesSectionLabel">OBJ Rate Denominators</div>
-      <div class="modal-field" id="capsSeriesCountField"><label>Series with a CTF Game</label><input type="number" id="editCapsSeriesCount" min="0"></div>
-      <div class="modal-field" id="hillSeriesCountField"><label>Series with a KOTH Game</label><input type="number" id="editHillSeriesCount" min="0"></div>
-      <div class="modal-field" id="ballSeriesCountField"><label>Series with an Oddball Game</label><input type="number" id="editBallSeriesCount" min="0"></div>
-    </div>
-    <div class="admin-msg" id="modalMsg"></div>
-    <div class="modal-actions" style="margin-top:1rem">
-      <button class="modal-cancel" onclick="closeModal()">Cancel</button>
-      <button class="admin-btn admin-btn-green" onclick="saveEdit()">Save Changes</button>
     </div>
   </div>
 </div>
@@ -685,31 +642,12 @@ async function switchMode(mode){
   document.getElementById('adminModeNote').innerHTML=`Currently managing: <strong>${mode} Leaderboard</strong>`;
   document.getElementById('content').innerHTML='<div class="loading">Loading leaderboard...</div>';
   const is1v1=mode==='1v1';
-  document.getElementById('tiedField').style.display=is1v1?'':'none';
-  document.getElementById('assistsField').style.display=is1v1?'none':'';
-  document.getElementById('objDivider').style.display=is1v1?'none':'';
-  document.getElementById('objSectionLabel').style.display=is1v1?'none':'';
-  document.getElementById('flagCapsField').style.display=is1v1?'none':'';
-  document.getElementById('hillSecsField').style.display=is1v1?'none':'';
-  document.getElementById('ballSecsField').style.display=is1v1?'none':'';
   document.getElementById('awardsBackfillSection').style.display=is1v1?'none':'';
   document.getElementById('debugPlayerSection').style.display=is1v1?'none':'';
   document.getElementById('orphanedNamesSection').style.display=is1v1?'none':'';
   document.getElementById('orphanedModeLabel').textContent=mode;
   document.getElementById('backfillModeLabel').textContent=mode;
   document.getElementById('removeModeLabel').textContent=mode;
-  document.getElementById('awardsDivider').style.display=is1v1?'none':'';
-  document.getElementById('awardsSectionLabel').style.display=is1v1?'none':'';
-  document.getElementById('seriesMVPCountField').style.display=(is1v1||mode==='2v2')?'none':'';
-  document.getElementById('topFraggerCountField').style.display=is1v1?'none':'';
-  document.getElementById('objMVPCountField').style.display=(is1v1||mode==='2v2')?'none':'';
-  document.getElementById('objSeriesDivider').style.display=is1v1?'none':'';
-  document.getElementById('objSeriesSectionLabel').style.display=is1v1?'none':'';
-  document.getElementById('capsSeriesCountField').style.display=is1v1?'none':'';
-  document.getElementById('hillSeriesCountField').style.display=is1v1?'none':'';
-  document.getElementById('ballSeriesCountField').style.display=is1v1?'none':'';
-  document.getElementById('topShitterCountField').style.display=is1v1?'none':'';
-  document.getElementById('assistKingCountField').style.display=is1v1?'none':'';
   await load();
 }
 
@@ -1499,70 +1437,10 @@ function populateAdminPanel(raw){
   [fromSel,toSel].forEach(sel=>{sel.innerHTML=entries.map(([key,p])=>`<option value="${key}">${p.displayName} (${key})</option>`).join('');});
   const listEl=document.getElementById('adminPlayerList');
   const is1v1=currentMode==='1v1';
-  listEl.innerHTML=entries.map(([key,p])=>`<div class="admin-player-row" id="row-${key}"><div class="admin-player-info"><div class="admin-player-name">${p.displayName}</div><div class="admin-player-key">key: ${key}</div><div class="admin-player-stats">${p.seriesPlayed} sessions · ${p.seriesWon}W ${is1v1?((p.seriesTied||0)+'T '):''}${p.seriesLost}L · ${p.kills}K / ${p.deaths}D</div></div><div class="admin-action-btns"><button class="admin-edit-btn" onclick="openEditModal('${key}')">Edit</button><button class="admin-delete-btn" onclick="doDelete('${key}','${p.displayName.replace(/'/g,"\\'")}')">Delete</button></div></div>`).join('');
+  listEl.innerHTML=entries.map(([key,p])=>`<div class="admin-player-row" id="row-${key}"><div class="admin-player-info"><div class="admin-player-name">${p.displayName}</div><div class="admin-player-key">key: ${key}</div><div class="admin-player-stats">${p.seriesPlayed} sessions · ${p.seriesWon}W ${is1v1?((p.seriesTied||0)+'T '):''}${p.seriesLost}L · ${p.kills}K / ${p.deaths}D</div></div><div class="admin-action-btns"><button class="admin-delete-btn" onclick="doDelete('${key}','${p.displayName.replace(/'/g,"\\'")}')">Delete</button></div></div>`).join('');
 }
 
-function openEditModal(key){
-  const p=allPlayersData[key];if(!p)return;
-  const is1v1=currentMode==='1v1';
-  document.getElementById('editKey').value=key;
-  document.getElementById('modalPlayerName').textContent=`Edit — ${p.displayName}`;
-  document.getElementById('editPlayed').value=p.seriesPlayed||0;
-  document.getElementById('editWon').value=p.seriesWon||0;
-  document.getElementById('editLost').value=p.seriesLost||0;
-  document.getElementById('editTied').value=p.seriesTied||0;
-  document.getElementById('editKills').value=p.kills||0;
-  document.getElementById('editDeaths').value=p.deaths||0;
-  document.getElementById('editAssists').value=p.assists||0;
-  document.getElementById('editFlagCaps').value=p.flagCaps||0;
-  document.getElementById('editHillSecs').value=p.hillSecs||0;
-  document.getElementById('editBallSecs').value=p.ballSecs||0;
-  document.getElementById('editSeriesMVPCount').value=p.seriesMVPCount||0;
-  document.getElementById('editTopFraggerCount').value=p.topFraggerCount||0;
-  document.getElementById('editTopShitterCount').value=p.topShitterCount||0;
-  document.getElementById('editAssistKingCount').value=p.assistKingCount||0;
-  document.getElementById('editObjMVPCount').value=p.objMVPCount||0;
-  document.getElementById('editCapsSeriesCount').value=p.capsSeriesCount||0;
-  document.getElementById('editHillSeriesCount').value=p.hillSeriesCount||0;
-  document.getElementById('editBallSeriesCount').value=p.ballSeriesCount||0;
-  document.getElementById('modalMsg').className='admin-msg';document.getElementById('modalMsg').style.display='none';
-  document.getElementById('editModal').classList.add('visible');
-}
-
-function closeModal(){document.getElementById('editModal').classList.remove('visible');}
-document.getElementById('editModal').addEventListener('click',function(e){if(e.target===this)closeModal();});
 document.getElementById('top10Modal').addEventListener('click',function(e){if(e.target===this)closeTop10Modal();});
-
-async function saveEdit(){
-  const key=document.getElementById('editKey').value;const msgEl=document.getElementById('modalMsg');msgEl.className='admin-msg';msgEl.style.display='none';
-  const is1v1=currentMode==='1v1';
-  const stats={
-    seriesPlayed:parseInt(document.getElementById('editPlayed').value)||0,
-    seriesWon:parseInt(document.getElementById('editWon').value)||0,
-    seriesLost:parseInt(document.getElementById('editLost').value)||0,
-    seriesTied:is1v1?(parseInt(document.getElementById('editTied').value)||0):0,
-    kills:parseInt(document.getElementById('editKills').value)||0,
-    deaths:parseInt(document.getElementById('editDeaths').value)||0,
-    assists:is1v1?0:(parseInt(document.getElementById('editAssists').value)||0),
-    flagCaps:is1v1?0:(parseInt(document.getElementById('editFlagCaps').value)||0),
-    hillSecs:is1v1?0:(parseInt(document.getElementById('editHillSecs').value)||0),
-    ballSecs:is1v1?0:(parseInt(document.getElementById('editBallSecs').value)||0),
-    seriesMVPCount:(is1v1||currentMode==='2v2')?0:(parseInt(document.getElementById('editSeriesMVPCount').value)||0),
-    topFraggerCount:is1v1?0:(parseInt(document.getElementById('editTopFraggerCount').value)||0),
-    topShitterCount:is1v1?0:(parseInt(document.getElementById('editTopShitterCount').value)||0),
-    assistKingCount:is1v1?0:(parseInt(document.getElementById('editAssistKingCount').value)||0),
-    objMVPCount:(is1v1||currentMode==='2v2')?0:(parseInt(document.getElementById('editObjMVPCount').value)||0),
-    capsSeriesCount:is1v1?0:(parseInt(document.getElementById('editCapsSeriesCount').value)||0),
-    hillSeriesCount:is1v1?0:(parseInt(document.getElementById('editHillSeriesCount').value)||0),
-    ballSeriesCount:is1v1?0:(parseInt(document.getElementById('editBallSeriesCount').value)||0)
-  };
-  try{
-    const resp=await fetch(WORKER_URL+'/leaderboard/edit',{method:'POST',headers:{'Content-Type':'application/json','X-Admin-Token':adminToken},body:JSON.stringify({key,stats,mode:currentMode})});
-    const result=await resp.json();if(result.error)throw new Error(result.error);
-    msgEl.textContent='✓ Stats saved successfully';msgEl.className='admin-msg success';
-    setTimeout(()=>{closeModal();load();},1200);
-  }catch(e){msgEl.textContent=`Error: ${e.message}`;msgEl.className='admin-msg error';}
-}
 
 async function doMerge(){
   const fromKey=document.getElementById('mergeFrom').value,toKey=document.getElementById('mergeTo').value;const msgEl=document.getElementById('mergeMsg');msgEl.className='admin-msg';msgEl.style.display='none';
@@ -1587,7 +1465,6 @@ async function doDelete(key,displayName){
   }catch(e){msgEl.textContent=`Error: ${e.message}`;msgEl.className='admin-msg error';}
 }
 
-document.getElementById('tiedField').style.display='none';
 document.getElementById('awardsBackfillSection').style.display='';
 document.getElementById('debugPlayerSection').style.display='';
 document.getElementById('orphanedNamesSection').style.display='';

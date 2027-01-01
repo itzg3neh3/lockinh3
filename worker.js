@@ -2453,45 +2453,6 @@ export default {
       }
     }
 
-    // ── POST /leaderboard/edit ───────────────────────────────────────────
-    if (request.method === 'POST' && url.pathname === '/leaderboard/edit') {
-      if (!await validateAdminToken(request, env)) return jsonResponse({ error: 'Unauthorized' }, 401, origin);
-      try {
-        const { key, stats, mode } = await request.json();
-        if (!key || !stats) throw new Error('key and stats required');
-        const resolvedMode = mode === '2v2' ? '2v2' : mode === '1v1' ? '1v1' : '4v4';
-        const lbRaw = await env.REPORTS.get(lbKey(resolvedMode));
-        if (!lbRaw) throw new Error('Leaderboard is empty');
-        const leaderboard = JSON.parse(lbRaw);
-        if (!leaderboard[key]) throw new Error(`Player "${key}" not found`);
-        leaderboard[key].seriesPlayed = stats.seriesPlayed;
-        leaderboard[key].seriesWon = stats.seriesWon;
-        leaderboard[key].seriesLost = stats.seriesLost;
-        leaderboard[key].seriesTied = stats.seriesTied || 0;
-        leaderboard[key].kills = stats.kills;
-        leaderboard[key].deaths = stats.deaths;
-        leaderboard[key].assists = stats.assists;
-        leaderboard[key].flagCaps = stats.flagCaps;
-        leaderboard[key].hillSecs = stats.hillSecs;
-        leaderboard[key].ballSecs = stats.ballSecs;
-        // Award counts are only overwritten if explicitly provided, so editing
-        // other stats never accidentally wipes a player's award history.
-        if (stats.seriesMVPCount !== undefined) leaderboard[key].seriesMVPCount = stats.seriesMVPCount;
-        if (stats.topFraggerCount !== undefined) leaderboard[key].topFraggerCount = stats.topFraggerCount;
-        if (stats.topShitterCount !== undefined) leaderboard[key].topShitterCount = stats.topShitterCount;
-        if (stats.assistKingCount !== undefined) leaderboard[key].assistKingCount = stats.assistKingCount;
-        if (stats.objMVPCount !== undefined) leaderboard[key].objMVPCount = stats.objMVPCount;
-        if (stats.hillSeriesCount !== undefined) leaderboard[key].hillSeriesCount = stats.hillSeriesCount;
-        if (stats.ballSeriesCount !== undefined) leaderboard[key].ballSeriesCount = stats.ballSeriesCount;
-        if (stats.capsSeriesCount !== undefined) leaderboard[key].capsSeriesCount = stats.capsSeriesCount;
-        await env.REPORTS.put(lbKey(resolvedMode), JSON.stringify(leaderboard));
-        await saveSnapshot(leaderboard, env, resolvedMode);
-        return jsonResponse({ status: 'saved' }, 200, origin);
-      } catch (err) {
-        return jsonResponse({ error: err.message }, 500, origin);
-      }
-    }
-
     // ── POST /leaderboard/merge ──────────────────────────────────────────
     if (request.method === 'POST' && url.pathname === '/leaderboard/merge') {
       if (!await validateAdminToken(request, env)) return jsonResponse({ error: 'Unauthorized' }, 401, origin);
