@@ -649,8 +649,79 @@ function subtractSeriesFromLeaderboard(leaderboard, games, seriesWinner, mode) {
   return playersAffected;
 }
 
-async function mergeSeriesIntoLeaderboard(games, seriesWinner, env, mode) {
-  const key = lbKey(mode);
+// ── Yearly leaderboards ───────────────────────────────────────────────
+// The all-time board (lbKey) keeps lifetime totals. Each calendar year also gets its own board
+// (lby:<mode>:<year>) that is updated alongside it. A series belongs to the year it was played in,
+// in US Eastern time (so a series after midnight on New Year's Eve ET counts for the new year).
+function etYear(iso) {
+  const d = new Date(iso);
+  if (isNaN(d)) return null;
+  return Number(new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', year: 'numeric' }).format(d));
+}
+function lbYearKey(mode, year) { return `lby:${mode}:${year}`; }
+const LB_FIRST_YEAR = 2026;   // everything played before the yearly boards existed is counted as this year
+const LB_SUM_FIELDS = ['seriesPlayed', 'seriesWon', 'seriesLost', 'seriesTied', 'kills', 'deaths', 'assists', 'flagCaps', 'hillSecs', 'ballSecs',
+  'seriesMVPCount', 'topFraggerCount', 'topShitterCount', 'assistKingCount', 'objMVPCount', 'hillSeriesCount', 'ballSeriesCount', 'capsSeriesCount'];
+
+// Folds player `fromKey` into `toKey` on one board (used to mirror admin merges/renames onto the yearly boards).
+function mergeBoardPlayers(lb, fromKey, toKey, toDisplay) {
+  const from = lb[fromKey];
+  if (!from || fromKey === toKey) return false;
+  if (!lb[toKey]) { lb[toKey] = from; lb[toKey].displayName = toDisplay; delete lb[fromKey]; return true; }
+  const to = lb[toKey];
+  LB_SUM_FIELDS.forEach(f => { to[f] = (to[f] || 0) + (from[f] || 0); });
+  to.displayName = toDisplay || to.displayName;
+  delete lb[fromKey];
+  return true;
+}
+
+// Runs fn(board) on every saved yearly board of a mode; fn returns false when it changed nothing.
+async function forEachYearBoard(env, mode, fn) {
+  const keys = await listAllKeys(env, `lby:${mode}:`);
+  for (const k of keys) {
+    const raw = await env.REPORTS.get(k.name);
+    if (!raw) continue;
+    let board; try { board = JSON.parse(raw); } catch (e) { continue; }
+    if (fn(board, k.name) === false) continue;
+    await env.REPORTS.put(k.name, JSON.stringify(board));
+  }
+}
+
+// One-time set-up (runs by itself the first time it is needed): the all-time board becomes the 2026 board,
+// minus any series that were already played in a later year, which are added to that year's board instead.
+async function ensureYearBoards(env, ctx) {
+  if (await env.REPORTS.get('lby:init')) return;
+  const { list, raws } = await loadHistory(env, ctx);
+  const later = []; // series from a year after LB_FIRST_YEAR, oldest first
+  list.forEach((k, i) => {
+    let e; try { e = raws[i] ? JSON.parse(raws[i]) : null; } catch (x) { e = null; }
+    if (!e || e.removedFromLeaderboard) return;
+    const y = etYear(e.playedAt);
+    if (y && y > LB_FIRST_YEAR) later.push({ e, y });
+  });
+  later.sort((a, b) => new Date(a.e.playedAt) - new Date(b.e.playedAt));
+  const report = { missingReports: 0, movedSeries: 0 };
+  for (const mode of ['4v4', '2v2', '1v1']) {
+    const allRaw = await env.REPORTS.get(lbKey(mode));
+    const base = allRaw ? JSON.parse(allRaw) : {};
+    const years = new Set([LB_FIRST_YEAR, etYear(new Date().toISOString())]);
+    later.filter(s => (s.e.mode || '4v4') === mode).forEach(s => years.add(s.y));
+    for (const y of years) if (y > LB_FIRST_YEAR) await env.REPORTS.put(lbYearKey(mode, y), '{}');
+    for (const s of later.filter(s => (s.e.mode || '4v4') === mode)) {
+      const rep = await env.REPORTS.get(s.e.reportId);
+      let games = null; try { games = rep ? JSON.parse(rep) : null; } catch (x) { games = null; }
+      if (!Array.isArray(games) || !games.length) { report.missingReports++; continue; }
+      await mergeSeriesIntoLeaderboard(games, s.e.seriesWinner, env, mode, s.y);
+      subtractSeriesFromLeaderboard(base, games, s.e.seriesWinner, mode);
+      report.movedSeries++;
+    }
+    await env.REPORTS.put(lbYearKey(mode, LB_FIRST_YEAR), JSON.stringify(base));
+  }
+  await env.REPORTS.put('lby:init', JSON.stringify({ at: new Date().toISOString(), ...report }));
+}
+
+async function mergeSeriesIntoLeaderboard(games, seriesWinner, env, mode, year) {
+  const key = year ? lbYearKey(mode, year) : lbKey(mode);
   const lbRaw = await env.REPORTS.get(key);
   const leaderboard = lbRaw ? JSON.parse(lbRaw) : {};
 
@@ -2386,7 +2457,9 @@ export default {
           }
         }
 
+        await ensureYearBoards(env, ctx);
         const leaderboard = await mergeSeriesIntoLeaderboard(games, seriesWinner, env, resolvedMode);
+        await mergeSeriesIntoLeaderboard(games, seriesWinner, env, resolvedMode, etYear(new Date().toISOString()));
         await saveSnapshot(leaderboard, env, resolvedMode);
         await env.REPORTS.put(fpKey, '1', { expirationTtl: 60 * 60 * 24 * 365 * 2 });
 
@@ -2412,9 +2485,28 @@ export default {
     if (request.method === 'GET' && url.pathname === '/leaderboard') {
       try {
         const mode = url.searchParams.get('mode') === '2v2' ? '2v2' : url.searchParams.get('mode') === '1v1' ? '1v1' : '4v4';
-        const data = await env.REPORTS.get(lbKey(mode));
+        const yearParam = url.searchParams.get('year');
+        let data;
+        if (yearParam && /^\d{4}$/.test(yearParam)) {
+          await ensureYearBoards(env, ctx);
+          data = await env.REPORTS.get(lbYearKey(mode, yearParam));
+        } else {
+          data = await env.REPORTS.get(lbKey(mode));
+        }
         if (!data) return jsonResponse({}, 200, origin);
         return jsonResponse(JSON.parse(data), 200, origin);
+      } catch (err) {
+        return jsonResponse({ error: err.message }, 500, origin);
+      }
+    }
+
+    // ── GET /leaderboard/years ───────────────────────────────────────────
+    if (request.method === 'GET' && url.pathname === '/leaderboard/years') {
+      try {
+        await ensureYearBoards(env, ctx);
+        const years = new Set([etYear(new Date().toISOString())]);
+        (await listAllKeys(env, 'lby:')).forEach(k => { const m = k.name.match(/^lby:[^:]+:(\d{4})$/); if (m) years.add(Number(m[1])); });
+        return jsonResponse({ years: [...years].sort((a, b) => b - a), current: etYear(new Date().toISOString()) }, 200, origin);
       } catch (err) {
         return jsonResponse({ error: err.message }, 500, origin);
       }
@@ -2490,6 +2582,7 @@ export default {
         delete leaderboard[fromKey];
         await env.REPORTS.put(lbKey(resolvedMode), JSON.stringify(leaderboard));
         await saveSnapshot(leaderboard, env, resolvedMode);
+        try { await forEachYearBoard(env, resolvedMode, b => mergeBoardPlayers(b, fromKey, toKey, to.displayName || toKey)); } catch (e) { /* yearly boards catch up on the next rebuild */ }
         let ruleAdded = false;
         if (remember !== false) {
           try { await saveAliases(env, addAliasRule(await loadAliases(env), fromDisplayName, to.displayName || toKey)); ruleAdded = true; } catch (e) { /* non-fatal */ }
@@ -2521,6 +2614,7 @@ export default {
         delete leaderboard[key];
         await env.REPORTS.put(lbKey(resolvedMode), JSON.stringify(leaderboard));
         await saveSnapshot(leaderboard, env, resolvedMode);
+        try { await forEachYearBoard(env, resolvedMode, b => { if (!b[key]) return false; delete b[key]; }); } catch (e) { /* non-fatal */ }
         return jsonResponse({ status: 'deleted' }, 200, origin);
       } catch (err) {
         return jsonResponse({ error: err.message }, 500, origin);
@@ -2779,6 +2873,11 @@ export default {
 
         await env.REPORTS.put(key, JSON.stringify(leaderboard));
         await saveSnapshot(leaderboard, env, resolvedMode);
+        try {
+          const yk = lbYearKey(resolvedMode, etYear(histEntry.playedAt) || LB_FIRST_YEAR);
+          const yRaw = await env.REPORTS.get(yk);
+          if (yRaw) { const yb = JSON.parse(yRaw); subtractSeriesFromLeaderboard(yb, games, seriesWinner, resolvedMode); await env.REPORTS.put(yk, JSON.stringify(yb)); }
+        } catch (e) { /* non-fatal */ }
 
         // Clear the duplicate-detection fingerprint so this series could be
         // re-added later without being blocked as a duplicate, if needed.
@@ -3093,6 +3192,13 @@ export default {
           entry.displayName = newName;
           lb[newKey] = entry;
           await env.REPORTS.put(lbKey(m), JSON.stringify(lb));
+          try {
+            await forEachYearBoard(env, m, b => {
+              if (!b[oldKey]) return false;
+              if (oldKey === newKey) { b[oldKey].displayName = newName; return; }
+              mergeBoardPlayers(b, oldKey, newKey, newName);
+            });
+          } catch (e) { /* non-fatal */ }
         }
 
         // 4. History entries + their saved game reports.
@@ -3176,6 +3282,12 @@ export default {
         const playersAffected = subtractSeriesFromLeaderboard(lb4, games, seriesWinner, '4v4');
         await env.REPORTS.put(lbKey('4v4'), JSON.stringify(lb4));
         await mergeSeriesIntoLeaderboard(games, seriesWinner, env, '2v2');
+        try {
+          const yr = etYear(entry.playedAt) || LB_FIRST_YEAR;
+          const yRaw = await env.REPORTS.get(lbYearKey('4v4', yr));
+          if (yRaw) { const yb = JSON.parse(yRaw); subtractSeriesFromLeaderboard(yb, games, seriesWinner, '4v4'); await env.REPORTS.put(lbYearKey('4v4', yr), JSON.stringify(yb)); }
+          await mergeSeriesIntoLeaderboard(games, seriesWinner, env, '2v2', yr);
+        } catch (e) { /* non-fatal */ }
 
         entry.mode = '2v2';
         await putHistory(env, historyKey, entry);

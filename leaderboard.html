@@ -31,6 +31,8 @@
   .mode-tabs { display: flex; gap: 6px; margin-bottom: 2rem; }
   .mode-tab { font-family: 'Barlow Condensed', sans-serif; font-size: 15px; font-weight: 700; letter-spacing: 2px; text-transform: uppercase; padding: 10px 24px; border-radius: 8px; border: 1.5px solid var(--border2); background: none; color: var(--muted); cursor: pointer; transition: all 0.15s; }
   .mode-tab:hover { color: var(--text); }
+  .year-select { appearance: auto; padding: 10px 14px; color: var(--text); background: var(--bg2, #12151c); letter-spacing: 1px; }
+  .mode-tabs { flex-wrap: wrap; }
   .mode-tab.active-4v4 { border-color: var(--s1-border); background: var(--s1-dim); color: var(--s1); }
   .mode-tab.active-2v2 { border-color: var(--s2-border); background: var(--s2-dim); color: var(--s2); }
   .mode-tab.active-1v1 { border-color: var(--s3-border); background: var(--s3-dim); color: var(--s3); }
@@ -247,13 +249,14 @@
       <a href="queue.html" class="nav-link">Queue</a>
     </div>
   </header>
-  <div class="page-title">All-Time Leaderboard</div>
-  <div class="page-sub">Cumulative stats across all series — updated after each verified report</div>
+  <div class="page-title" id="pageTitle">Leaderboard</div>
+  <div class="page-sub" id="pageSub">Cumulative stats for the selected year — updated after each verified report</div>
 
   <div class="mode-tabs">
     <button class="mode-tab active-4v4" id="tab4v4" onclick="switchMode('4v4')">4v4</button>
     <button class="mode-tab" id="tab2v2" onclick="switchMode('2v2')">2v2</button>
     <button class="mode-tab" id="tab1v1" onclick="switchMode('1v1')">1v1</button>
+    <select id="yearSelect" class="mode-tab year-select" onchange="switchYear(this.value)" aria-label="Year" style="margin-left:auto;"></select>
   </div>
 
   <div class="search-wrap">
@@ -403,7 +406,7 @@
 <div class="modal-overlay" id="top10Modal">
   <div class="modal">
     <div class="modal-title" id="top10Title">Top 10</div>
-    <div class="modal-sub">Ranked all-time across every recorded series for this mode.</div>
+    <div class="modal-sub">Ranked across the series in the selected year (or all time).</div>
     <div id="top10List" style="display:flex;flex-direction:column;gap:8px;max-height:420px;overflow-y:auto;"></div>
     <div class="modal-actions" style="margin-top:1.25rem">
       <button class="modal-cancel" onclick="closeTop10Modal()">Close</button>
@@ -422,6 +425,29 @@ let currentMode='4v4';
 let currentSort='kills';
 let leaderboardData=[];
 let historyEntries=[];
+let currentYear='';            // 'YYYY' or 'all'
+let availableYears=[];
+function etYearOf(iso){try{return Number(new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',year:'numeric'}).format(new Date(iso)));}catch(e){return null;}}
+function viewHistory(){
+  if(!currentYear||currentYear==='all')return historyEntries;
+  return historyEntries.filter(e=>String(etYearOf(e.playedAt))===currentYear);
+}
+function yearLabel(){return currentYear==='all'?'All-Time':currentYear;}
+function updateYearUI(){
+  const sel=document.getElementById('yearSelect');
+  sel.innerHTML=availableYears.map(y=>`<option value="${y}"${String(y)===currentYear?' selected':''}>${y}</option>`).join('')+`<option value="all"${currentYear==='all'?' selected':''}>All Time</option>`;
+  document.getElementById('pageTitle').textContent=(currentYear==='all'?'All-Time':currentYear)+' Leaderboard';
+  document.getElementById('pageSub').textContent=currentYear==='all'?'Lifetime stats across every series — updated after each verified report':`Stats for series played in ${currentYear} (US Eastern time) — use the dropdown for other years or All Time`;
+}
+async function initYears(){
+  try{
+    const r=await fetch(WORKER_URL+'/leaderboard/years');const j=await r.json();
+    availableYears=(j.years&&j.years.length?j.years:[new Date().getFullYear()]);
+    if(!currentYear)currentYear=String(j.current||availableYears[0]);
+  }catch(e){availableYears=[new Date().getFullYear()];if(!currentYear)currentYear=String(availableYears[0]);}
+  updateYearUI();
+}
+async function switchYear(y){currentYear=y;updateYearUI();document.getElementById('content').innerHTML='<div class="loading">Loading leaderboard...</div>';await load();}
 let historyLoaded=false;
 const MIN_SERIES=5;
 const AWARD_MINI_DEFS=[
@@ -559,7 +585,7 @@ function openTop10Modal(type){
   const pool=getQualifiedPool();
   const meta=AWARD_META[type];
   const ranking=getAwardRanking(pool,type).slice(0,10);
-  document.getElementById('top10Title').innerHTML=`${meta.icon} All-Time ${meta.label} — Top 10`;
+  document.getElementById('top10Title').innerHTML=`${meta.icon} ${yearLabel()} ${meta.label} — Top 10`;
   const listEl=document.getElementById('top10List');
   listEl.innerHTML=ranking.length?ranking.map((p,i)=>`
     <div class="top10-row">
@@ -573,8 +599,8 @@ function openTop10Modal(type){
 }
 
 function openTop10DuoModal(){
-  const ranking=getDuoRanking(historyEntries,currentMode).slice(0,10);
-  document.getElementById('top10Title').innerHTML='👥 All-Time Best Duos — Top 10';
+  const ranking=getDuoRanking(viewHistory(),currentMode).slice(0,10);
+  document.getElementById('top10Title').innerHTML='👥 '+yearLabel()+' Best Duos — Top 10';
   const listEl=document.getElementById('top10List');
   listEl.innerHTML=ranking.length?ranking.map((d,i)=>{
     const pct=Math.round((d.wins/d.seriesPlayed)*100);
@@ -651,17 +677,26 @@ async function switchMode(mode){
   await load();
 }
 
+// The admin tools (merge, rename, delete…) always work on the all-time board and mirror onto the yearly boards.
+async function loadAdminAllTime(rawIfAllTime){
+  try{
+    let all=rawIfAllTime;
+    if(currentYear!=='all'||!all){const r=await fetch(WORKER_URL+'/leaderboard?mode='+currentMode);all=await r.json();}
+    populateAdminPanel(all);
+  }catch(e){}
+}
 async function load(){
   try{
-    const resp=await fetch(WORKER_URL+'/leaderboard?mode='+currentMode);
+    if(!currentYear)await initYears();
+    const resp=await fetch(WORKER_URL+'/leaderboard?mode='+currentMode+(currentYear&&currentYear!=='all'?'&year='+currentYear:''));
     if(!resp.ok)throw new Error('Failed to load');
     const raw=await resp.json();
     allPlayersData=raw;
     const players=Object.values(raw);
-    if(!players.length){document.getElementById('content').innerHTML=`<div class="empty"><h2>No ${currentMode} data yet</h2><p>Run a ${currentMode} report and add it to the leaderboard to get started.</p></div>`;return;}
+    if(!players.length){if(adminToken)loadAdminAllTime();document.getElementById('content').innerHTML=`<div class="empty"><h2>No ${currentMode} data${currentYear&&currentYear!=='all'?' for '+currentYear:''} yet</h2><p>Run a ${currentMode} report and add it to the leaderboard to get started.</p></div>`;return;}
     leaderboardData=players;
     render();
-    if(adminToken){populateAdminPanel(raw);loadSnapshots();renderRemoveSeriesList();}
+    if(adminToken){loadAdminAllTime(raw);loadSnapshots();renderRemoveSeriesList();}
 
     // History (needed only for the Best Duo callout) loads in the background so it
     // never delays the rest of the leaderboard from showing up instantly. Once it
@@ -719,9 +754,9 @@ function render(){
   const objMVP = objMVPRanking[0]||null;
   const assistKingRanking = !is1v1 ? getAwardRanking(pool,'assistKingCount') : [];
   const assistKing = assistKingRanking[0]||null;
-  const duoRanking = !is1v1 ? getDuoRanking(historyEntries,currentMode) : [];
+  const duoRanking = !is1v1 ? getDuoRanking(viewHistory(),currentMode) : [];
   // Current win/loss streaks from History (fills in once History finishes loading).
-  const streakMap = historyLoaded ? piStreaks(historyEntries,currentMode) : {};
+  const streakMap = historyLoaded ? piStreaks(viewHistory(),currentMode) : {};
   const bestDuo = duoRanking[0]||null;
   const topShitterRanking = !is1v1 ? getAwardRanking(pool,'topShitterCount') : [];
   let topShitter=null;
@@ -790,13 +825,13 @@ function render(){
 
   function duoCalloutHtml(){
     if(!historyLoaded){
-      return `<div class="callout-card callout-orange" style="opacity:0.5"><div class="callout-icon">👥</div><div><div class="callout-eyebrow ey-orange">All-Time Best Duo</div><div class="callout-name">Loading…</div></div></div>`;
+      return `<div class="callout-card callout-orange" style="opacity:0.5"><div class="callout-icon">👥</div><div><div class="callout-eyebrow ey-orange">${yearLabel()} Best Duo</div><div class="callout-name">Loading…</div></div></div>`;
     }
     if(!bestDuo)return'';
     const pct=Math.round((bestDuo.wins/bestDuo.seriesPlayed)*100);
     const tieTxt=bestDuo.ties>0?`-${bestDuo.ties}T`:'';
     const link=duoRanking.length>1?top10LinkHtml('ey-orange',"openTop10DuoModal()"):'';
-    return `<div class="callout-card callout-orange"><div class="callout-icon">👥</div><div><div class="callout-eyebrow ey-orange">All-Time Best Duo</div><div class="callout-name">${bestDuo.names[0]} &amp; ${bestDuo.names[1]}</div><div class="callout-stat">${bestDuo.wins}-${bestDuo.losses}${tieTxt} (${pct}%) as Teammates &nbsp;·&nbsp; ${bestDuo.seriesPlayed} Series Together</div>${link}</div></div>`;
+    return `<div class="callout-card callout-orange"><div class="callout-icon">👥</div><div><div class="callout-eyebrow ey-orange">${yearLabel()} Best Duo</div><div class="callout-name">${bestDuo.names[0]} &amp; ${bestDuo.names[1]}</div><div class="callout-stat">${bestDuo.wins}-${bestDuo.losses}${tieTxt} (${pct}%) as Teammates &nbsp;·&nbsp; ${bestDuo.seriesPlayed} Series Together</div>${link}</div></div>`;
   }
 
   // A permanent joke callout — always shows the same player regardless of mode or
@@ -807,30 +842,30 @@ function render(){
   if(is1v1){
     calloutsHtml=swindlerBannerHtml+`<div class="alltime-grid">
       <div>
-        ${topFragger?`<div class="callout-card callout-gold"><div class="callout-icon">⭐</div><div><div class="callout-eyebrow ey-gold">All-Time Top Fragger</div><div class="callout-name">${topFragger.displayName}</div><div class="callout-stat">${topFragger.kills} Kills &nbsp;·&nbsp; ${kd(topFragger.kills,topFragger.deaths)} K/D &nbsp;·&nbsp; ${topFragger.seriesPlayed} Sessions</div></div></div>`:''}
+        ${topFragger?`<div class="callout-card callout-gold"><div class="callout-icon">⭐</div><div><div class="callout-eyebrow ey-gold">${yearLabel()} Top Fragger</div><div class="callout-name">${topFragger.displayName}</div><div class="callout-stat">${topFragger.kills} Kills &nbsp;·&nbsp; ${kd(topFragger.kills,topFragger.deaths)} K/D &nbsp;·&nbsp; ${topFragger.seriesPlayed} Sessions</div></div></div>`:''}
       </div>
       <div>
-        ${topShitter?`<div class="callout-card callout-red"><div class="callout-icon">🍆</div><div><div class="callout-eyebrow ey-red">All-Time Top Shitter</div><div class="callout-name">${topShitter.displayName}</div><div class="callout-stat">${topShitter.deaths} Deaths &nbsp;·&nbsp; ${kd(topShitter.kills,topShitter.deaths)} K/D &nbsp;·&nbsp; ${topShitter.seriesPlayed} Sessions</div></div></div>`:''}
+        ${topShitter?`<div class="callout-card callout-red"><div class="callout-icon">🍆</div><div><div class="callout-eyebrow ey-red">${yearLabel()} Top Shitter</div><div class="callout-name">${topShitter.displayName}</div><div class="callout-stat">${topShitter.deaths} Deaths &nbsp;·&nbsp; ${kd(topShitter.kills,topShitter.deaths)} K/D &nbsp;·&nbsp; ${topShitter.seriesPlayed} Sessions</div></div></div>`:''}
       </div>
     </div>`;
   } else if(currentMode==='2v2'){
     // 2v2 has no MVP/OBJ MVP, so this is a 2-row x 2-col grid:
     // Top Fragger | Assist King, then Best Duo | Top Shitter
     calloutsHtml=swindlerBannerHtml+`<div class="mvp-grid-2col">
-      ${topFragger?`<div class="callout-card callout-gold"><div class="callout-icon">⭐</div><div><div class="callout-eyebrow ey-gold">All-Time Top Fragger</div><div class="callout-name">${topFragger.displayName}</div><div class="callout-stat">${topFragger.topFraggerCount}&times; Top Fragger &nbsp;·&nbsp; ${topFragger.seriesPlayed} Series Played</div>${topFraggerRanking.length>1?top10LinkHtml('ey-gold',"openTop10Modal('topFraggerCount')"):''}</div></div>`:''}
-      ${assistKing?`<div class="callout-card callout-blue"><div class="callout-icon">🤝</div><div><div class="callout-eyebrow ey-blue">All-Time Assist King</div><div class="callout-name">${assistKing.displayName}</div><div class="callout-stat">${assistKing.assistKingCount}&times; Assist King &nbsp;·&nbsp; ${assistKing.seriesPlayed} Series Played</div>${assistKingRanking.length>1?top10LinkHtml('ey-blue',"openTop10Modal('assistKingCount')"):''}</div></div>`:''}
+      ${topFragger?`<div class="callout-card callout-gold"><div class="callout-icon">⭐</div><div><div class="callout-eyebrow ey-gold">${yearLabel()} Top Fragger</div><div class="callout-name">${topFragger.displayName}</div><div class="callout-stat">${topFragger.topFraggerCount}&times; Top Fragger &nbsp;·&nbsp; ${topFragger.seriesPlayed} Series Played</div>${topFraggerRanking.length>1?top10LinkHtml('ey-gold',"openTop10Modal('topFraggerCount')"):''}</div></div>`:''}
+      ${assistKing?`<div class="callout-card callout-blue"><div class="callout-icon">🤝</div><div><div class="callout-eyebrow ey-blue">${yearLabel()} Assist King</div><div class="callout-name">${assistKing.displayName}</div><div class="callout-stat">${assistKing.assistKingCount}&times; Assist King &nbsp;·&nbsp; ${assistKing.seriesPlayed} Series Played</div>${assistKingRanking.length>1?top10LinkHtml('ey-blue',"openTop10Modal('assistKingCount')"):''}</div></div>`:''}
       ${duoCalloutHtml()}
-      ${topShitter?`<div class="callout-card callout-red"><div class="callout-icon">🍆</div><div><div class="callout-eyebrow ey-red">All-Time Top Shitter</div><div class="callout-name">${topShitter.displayName}</div><div class="callout-stat">${topShitter.topShitterCount}&times; Top Shitter &nbsp;·&nbsp; ${topShitter.seriesPlayed} Series Played</div>${topShitterRanking.length>1?top10LinkHtml('ey-red',"openTop10Modal('topShitterCount')"):''}</div></div>`:''}
+      ${topShitter?`<div class="callout-card callout-red"><div class="callout-icon">🍆</div><div><div class="callout-eyebrow ey-red">${yearLabel()} Top Shitter</div><div class="callout-name">${topShitter.displayName}</div><div class="callout-stat">${topShitter.topShitterCount}&times; Top Shitter &nbsp;·&nbsp; ${topShitter.seriesPlayed} Series Played</div>${topShitterRanking.length>1?top10LinkHtml('ey-red',"openTop10Modal('topShitterCount')"):''}</div></div>`:''}
     </div>`;
   } else {
     // 4v4: 3-row x 2-col grid — MVP | Top Fragger, Assist King | OBJ MVP, Best Duo | Top Shitter
     calloutsHtml=swindlerBannerHtml+`<div class="mvp-grid-2col">
-      ${allTimeMVP?`<div class="callout-card callout-purple"><div class="callout-icon">🏆</div><div><div class="callout-eyebrow ey-purple">All-Time MVP</div><div class="callout-name">${allTimeMVP.displayName}</div><div class="callout-stat">${allTimeMVP.seriesMVPCount}&times; Series MVP &nbsp;·&nbsp; ${allTimeMVP.seriesPlayed} Series Played</div>${mvpRanking.length>1?top10LinkHtml('ey-purple',"openTop10Modal('seriesMVPCount')"):''}</div></div>`:''}
-      ${topFragger?`<div class="callout-card callout-gold"><div class="callout-icon">⭐</div><div><div class="callout-eyebrow ey-gold">All-Time Top Fragger</div><div class="callout-name">${topFragger.displayName}</div><div class="callout-stat">${topFragger.topFraggerCount}&times; Top Fragger &nbsp;·&nbsp; ${topFragger.seriesPlayed} Series Played</div>${topFraggerRanking.length>1?top10LinkHtml('ey-gold',"openTop10Modal('topFraggerCount')"):''}</div></div>`:''}
-      ${assistKing?`<div class="callout-card callout-blue"><div class="callout-icon">🤝</div><div><div class="callout-eyebrow ey-blue">All-Time Assist King</div><div class="callout-name">${assistKing.displayName}</div><div class="callout-stat">${assistKing.assistKingCount}&times; Assist King &nbsp;·&nbsp; ${assistKing.seriesPlayed} Series Played</div>${assistKingRanking.length>1?top10LinkHtml('ey-blue',"openTop10Modal('assistKingCount')"):''}</div></div>`:''}
-      ${objMVP?`<div class="callout-card callout-green"><div class="callout-icon">🎯</div><div><div class="callout-eyebrow ey-green">All-Time OBJ MVP</div><div class="callout-name">${objMVP.displayName}</div><div class="callout-stat">${objMVP.objMVPCount}&times; OBJ MVP &nbsp;·&nbsp; ${objMVP.seriesPlayed} Series Played</div>${objMVPRanking.length>1?top10LinkHtml('ey-green',"openTop10Modal('objMVPCount')"):''}</div></div>`:''}
+      ${allTimeMVP?`<div class="callout-card callout-purple"><div class="callout-icon">🏆</div><div><div class="callout-eyebrow ey-purple">${yearLabel()} MVP</div><div class="callout-name">${allTimeMVP.displayName}</div><div class="callout-stat">${allTimeMVP.seriesMVPCount}&times; Series MVP &nbsp;·&nbsp; ${allTimeMVP.seriesPlayed} Series Played</div>${mvpRanking.length>1?top10LinkHtml('ey-purple',"openTop10Modal('seriesMVPCount')"):''}</div></div>`:''}
+      ${topFragger?`<div class="callout-card callout-gold"><div class="callout-icon">⭐</div><div><div class="callout-eyebrow ey-gold">${yearLabel()} Top Fragger</div><div class="callout-name">${topFragger.displayName}</div><div class="callout-stat">${topFragger.topFraggerCount}&times; Top Fragger &nbsp;·&nbsp; ${topFragger.seriesPlayed} Series Played</div>${topFraggerRanking.length>1?top10LinkHtml('ey-gold',"openTop10Modal('topFraggerCount')"):''}</div></div>`:''}
+      ${assistKing?`<div class="callout-card callout-blue"><div class="callout-icon">🤝</div><div><div class="callout-eyebrow ey-blue">${yearLabel()} Assist King</div><div class="callout-name">${assistKing.displayName}</div><div class="callout-stat">${assistKing.assistKingCount}&times; Assist King &nbsp;·&nbsp; ${assistKing.seriesPlayed} Series Played</div>${assistKingRanking.length>1?top10LinkHtml('ey-blue',"openTop10Modal('assistKingCount')"):''}</div></div>`:''}
+      ${objMVP?`<div class="callout-card callout-green"><div class="callout-icon">🎯</div><div><div class="callout-eyebrow ey-green">${yearLabel()} OBJ MVP</div><div class="callout-name">${objMVP.displayName}</div><div class="callout-stat">${objMVP.objMVPCount}&times; OBJ MVP &nbsp;·&nbsp; ${objMVP.seriesPlayed} Series Played</div>${objMVPRanking.length>1?top10LinkHtml('ey-green',"openTop10Modal('objMVPCount')"):''}</div></div>`:''}
       ${duoCalloutHtml()}
-      ${topShitter?`<div class="callout-card callout-red"><div class="callout-icon">🍆</div><div><div class="callout-eyebrow ey-red">All-Time Top Shitter</div><div class="callout-name">${topShitter.displayName}</div><div class="callout-stat">${topShitter.topShitterCount}&times; Top Shitter &nbsp;·&nbsp; ${topShitter.seriesPlayed} Series Played</div>${topShitterRanking.length>1?top10LinkHtml('ey-red',"openTop10Modal('topShitterCount')"):''}</div></div>`:''}
+      ${topShitter?`<div class="callout-card callout-red"><div class="callout-icon">🍆</div><div><div class="callout-eyebrow ey-red">${yearLabel()} Top Shitter</div><div class="callout-name">${topShitter.displayName}</div><div class="callout-stat">${topShitter.topShitterCount}&times; Top Shitter &nbsp;·&nbsp; ${topShitter.seriesPlayed} Series Played</div>${topShitterRanking.length>1?top10LinkHtml('ey-red',"openTop10Modal('topShitterCount')"):''}</div></div>`:''}
     </div>`;
   }
 
