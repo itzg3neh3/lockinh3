@@ -1109,7 +1109,7 @@ async function checkPassword(){
   try{
     const resp=await fetch(WORKER_URL+'/admin/auth',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:input.value})});
     const result=await resp.json();
-    if(result.token){adminToken=result.token;input.value='';document.getElementById('adminLocked').style.display='none';document.getElementById('adminUnlocked').classList.add('visible');populateAdminPanel(allPlayersData);loadSnapshots();renderRemoveSeriesList();}
+    if(result.token){adminToken=result.token;input.value='';document.getElementById('adminLocked').style.display='none';document.getElementById('adminUnlocked').classList.add('visible');loadAdminAllTime(currentYear==="all"?allPlayersData:null);loadSnapshots();renderRemoveSeriesList();}
     else{errEl.style.display='block';input.value='';}
   }catch(e){errEl.textContent='Connection error — try again';errEl.style.display='block';input.value='';}
 }
