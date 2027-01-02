@@ -449,7 +449,13 @@ async function initYears(){
 }
 async function switchYear(y){currentYear=y;updateYearUI();document.getElementById('content').innerHTML='<div class="loading">Loading leaderboard...</div>';await load();}
 let historyLoaded=false;
-const MIN_SERIES=5;
+let MIN_SERIES=5;
+// Early in a new year nobody has played 5 series yet, which would hide every callout and per-series stat.
+// So the bar scales with how much has been played: 20% of the busiest player's series, never more than 5, never less than 1.
+function updateMinSeries(players){
+  const most=players.reduce((m,p)=>Math.max(m,p.seriesPlayed||0),0);
+  MIN_SERIES=Math.min(5,Math.max(1,Math.ceil(most*0.2)));
+}
 const AWARD_MINI_DEFS=[
   {key:'seriesMVPCount',icon:'🏆',color:'purple'},
   {key:'topFraggerCount',icon:'⭐',color:'gold'},
@@ -694,7 +700,7 @@ async function load(){
     allPlayersData=raw;
     const players=Object.values(raw);
     if(!players.length){if(adminToken)loadAdminAllTime();document.getElementById('content').innerHTML=`<div class="empty"><h2>No ${currentMode} data${currentYear&&currentYear!=='all'?' for '+currentYear:''} yet</h2><p>Run a ${currentMode} report and add it to the leaderboard to get started.</p></div>`;return;}
-    leaderboardData=players;
+    leaderboardData=players;updateMinSeries(players);
     render();
     if(adminToken){loadAdminAllTime(raw);loadSnapshots();renderRemoveSeriesList();}
 
@@ -766,7 +772,7 @@ function render(){
     topShitter=[...pool].filter(p=>p.deaths>0).sort((a,b)=>(a.kills/a.deaths)-(b.kills/b.deaths))[0];
   }
 
-  const OBJ_MIN_SAMPLE=3;
+  const OBJ_MIN_SAMPLE=Math.min(3,MIN_SERIES);
   const sorted=[...players].sort((a,b)=>{
     // Rate-based stats (K/D, KDA, and the per-series OBJ rates) are easily skewed by a
     // tiny sample — one great game with only 1-2 series played can outrank a veteran's
