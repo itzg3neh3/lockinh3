@@ -11,8 +11,8 @@
 // Loaded via <script src="archetypes.js"></script> on leaderboard.html and
 // player.html — everything here is just plain globals, no build step or exports.
 
-const ARCHETYPE_MIN_SERIES = 5;      // same MIN_SERIES bar used for leaderboard sorting
-const ARCHETYPE_OBJ_MIN_SAMPLE = 8;  // higher than the leaderboard's own OBJ_MIN_SAMPLE (3) —
+let ARCHETYPE_MIN_SERIES = 5;      // same MIN_SERIES bar used for leaderboard sorting
+let ARCHETYPE_OBJ_MIN_SAMPLE = 8;  // higher than the leaderboard's own OBJ_MIN_SAMPLE (3) —
                                        // archetypes take the BEST of a player's 3 OBJ categories,
                                        // so a small sample in just one category can swing the whole
                                        // tag off variance alone. A higher bar here (this constant is

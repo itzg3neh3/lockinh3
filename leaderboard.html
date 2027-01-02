@@ -414,7 +414,7 @@
   </div>
 </div>
 
-<script src="archetypes.js?v=5"></script>
+<script src="archetypes.js?v=6"></script>
 <script src="playerinsights.js?v=1"></script>
 <script>
 const WORKER_URL='https://lockinh3.gmil88.workers.dev';
@@ -455,6 +455,10 @@ let MIN_SERIES=5;
 function updateMinSeries(players){
   const most=players.reduce((m,p)=>Math.max(m,p.seriesPlayed||0),0);
   MIN_SERIES=Math.min(5,Math.max(1,Math.ceil(most*0.2)));
+  // Playstyle badges use the same idea: full bars (5 series / 8 per OBJ type) once a board has plenty of data,
+  // lower bars early in a year so badges still appear. They are ranked against everyone on the selected board.
+  ARCHETYPE_MIN_SERIES=Math.max(2,MIN_SERIES);
+  ARCHETYPE_OBJ_MIN_SAMPLE=Math.min(8,Math.max(2,Math.ceil(ARCHETYPE_MIN_SERIES*1.6)));
 }
 const AWARD_MINI_DEFS=[
   {key:'seriesMVPCount',icon:'🏆',color:'purple'},
